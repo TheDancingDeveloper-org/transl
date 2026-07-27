@@ -93,6 +93,18 @@ class TranslatorViewModelTest {
     }
 
     @Test
+    fun attemptingToSpeakWithoutPermissionIsVisibleAsFailure() {
+        val viewModel = TranslatorViewModel()
+
+        viewModel.beginListening()
+
+        assertEquals(
+            ConversationState.Failure("Microphone permission is needed to speak a translation."),
+            viewModel.state,
+        )
+    }
+
+    @Test
     fun finalSpeechTranscriptUpdatesTheDraft() {
         val recognizer = FakeSpeechRecognizer()
         val viewModel = TranslatorViewModel(speechRecognizer = recognizer)

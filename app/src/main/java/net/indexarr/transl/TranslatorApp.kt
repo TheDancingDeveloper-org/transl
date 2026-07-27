@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.AlertDialog
@@ -22,6 +21,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
@@ -31,7 +32,6 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
@@ -40,6 +40,17 @@ import kotlinx.coroutines.launch
 fun TranslatorApp(viewModel: TranslatorViewModel) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
+    val microphoneInteraction = remember { MutableInteractionSource() }
+    val microphonePressed by microphoneInteraction.collectIsPressedAsState()
+    var wasMicrophonePressed by remember { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(microphonePressed) {
+        if (microphonePressed && !wasMicrophonePressed) {
+            viewModel.beginListening()
+        } else if (!microphonePressed && wasMicrophonePressed) {
+            viewModel.stopListening()
+        }
+        wasMicrophonePressed = microphonePressed
+    }
     Column(Modifier.fillMaxSize()) {
         TopAppBar(
             title = { Text("Transl") },
@@ -83,15 +94,7 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Button(
                     onClick = {},
-                    modifier = Modifier.pointerInput(Unit) {
-                        detectTapGestures(
-                            onPress = {
-                                viewModel.beginListening()
-                                tryAwaitRelease()
-                                viewModel.stopListening()
-                            },
-                        )
-                    },
+                    interactionSource = microphoneInteraction,
                 ) { Text("Hold to speak") }
                 Button(onClick = { scope.launch { viewModel.translateDraft() } }) { Text("Translate") }
             }

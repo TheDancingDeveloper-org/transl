@@ -67,7 +67,7 @@ class TranslatorViewModel(
 
     fun beginListening() {
         if (!microphonePermissionGranted) {
-            ConversationState.Failure("Microphone permission is needed to speak a translation.")
+            state = ConversationState.Failure("Microphone permission is needed to speak a translation.")
             return
         }
         result = null
