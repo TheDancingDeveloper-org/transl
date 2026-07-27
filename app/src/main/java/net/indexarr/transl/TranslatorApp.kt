@@ -20,6 +20,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.Checkbox
 import androidx.compose.runtime.Composable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -156,12 +157,15 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
 private fun OnlineSettingsDialog(
     settings: OnlineTranslationSettings,
     onDismiss: () -> Unit,
-    onSave: (apiKey: String, model: String, speechRate: Float) -> Unit,
+    onSave: (apiKey: String, model: String, speechRate: Float, allowDeviceSpeechService: Boolean) -> Unit,
     onDeleteLocalData: () -> Unit,
 ) {
     var apiKey by remember(settings.apiKey) { mutableStateOf(settings.apiKey) }
     var model by remember(settings.model) { mutableStateOf(settings.model) }
     var speechRate by remember(settings.speechRate) { mutableStateOf(settings.speechRate) }
+    var allowDeviceSpeechService by remember(settings.allowDeviceSpeechService) {
+        mutableStateOf(settings.allowDeviceSpeechService)
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Online translation") },
@@ -184,6 +188,19 @@ private fun OnlineSettingsDialog(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
+                Row {
+                    Checkbox(
+                        checked = allowDeviceSpeechService,
+                        onCheckedChange = { allowDeviceSpeechService = it },
+                    )
+                    Column {
+                        Text("Use phone speech service if offline speech is unavailable")
+                        Text(
+                            "This may send microphone audio to your phone's speech provider.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = speechRate.toString(),
                     onValueChange = { speechRate = it.toFloatOrNull()?.coerceIn(0.5f, 2.0f) ?: speechRate },
@@ -197,7 +214,9 @@ private fun OnlineSettingsDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(apiKey, model, speechRate) }) { Text("Save") }
+            TextButton(onClick = {
+                onSave(apiKey, model, speechRate, allowDeviceSpeechService)
+            }) { Text("Save") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }

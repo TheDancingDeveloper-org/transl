@@ -54,7 +54,12 @@ class OpenAiCompatibleTranslationServiceTest {
 
     private class FixedSettingsStore(private val settings: OnlineTranslationSettings) : OnlineTranslationSettingsStore {
         override fun load() = settings
-        override fun save(apiKey: String, model: String, speechRate: Float) = Unit
+        override fun save(
+            apiKey: String,
+            model: String,
+            speechRate: Float,
+            allowDeviceSpeechService: Boolean,
+        ) = Unit
         override fun clear() = Unit
     }
 

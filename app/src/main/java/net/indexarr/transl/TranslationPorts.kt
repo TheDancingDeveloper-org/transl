@@ -6,6 +6,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.os.Build
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.TranslatorOptions
@@ -41,6 +42,7 @@ interface SpeechSynthesizer {
 interface SpeechRecognizerPort {
     fun start(
         language: Language,
+        allowDeviceSpeechService: Boolean,
         onPartialTranscript: (String) -> Unit,
         onFinalTranscript: (String) -> Unit,
         onError: (String) -> Unit,
@@ -51,9 +53,9 @@ interface SpeechRecognizerPort {
 }
 
 /**
- * Uses Android's installed speech recognition service and explicitly prefers on-device results.
- * The device may still report that no offline recognizer is available; callers receive that as a
- * recoverable error rather than silently recording or uploading audio themselves.
+ * Uses Android's dedicated on-device recognizer when one is installed. A caller can explicitly
+ * opt into the phone's regular speech service when an on-device recognizer is unavailable; that
+ * service may send microphone audio to its provider.
  */
 class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
     private val appContext = context.applicationContext
@@ -61,16 +63,13 @@ class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
 
     override fun start(
         language: Language,
+        allowDeviceSpeechService: Boolean,
         onPartialTranscript: (String) -> Unit,
         onFinalTranscript: (String) -> Unit,
         onError: (String) -> Unit,
     ) {
-        if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
-            onError("No speech recognizer is available on this device")
-            return
-        }
         recognizer?.destroy()
-        recognizer = SpeechRecognizer.createSpeechRecognizer(appContext).apply {
+        recognizer = createRecognizer(allowDeviceSpeechService, onError)?.apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: android.os.Bundle?) = Unit
                 override fun onBeginningOfSpeech() = Unit
@@ -96,11 +95,33 @@ class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
                 Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                     .putExtra(RecognizerIntent.EXTRA_LANGUAGE, language.localeTag)
                     .putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language.localeTag)
-                    .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
                     .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                     .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1),
             )
         }
+    }
+
+    private fun createRecognizer(
+        allowDeviceSpeechService: Boolean,
+        onError: (String) -> Unit,
+    ): SpeechRecognizer? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)
+        ) {
+            return runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext) }
+                .getOrElse {
+                    onError("The installed on-device speech recognizer could not start")
+                    null
+                }
+        }
+        if (allowDeviceSpeechService && SpeechRecognizer.isRecognitionAvailable(appContext)) {
+            return SpeechRecognizer.createSpeechRecognizer(appContext)
+        }
+        onError(
+            "On-device speech recognition is unavailable. Enable “Use phone speech service” in " +
+                "Settings to use the device service, which may send microphone audio to its provider.",
+        )
+        return null
     }
 
     override fun stop() {
@@ -128,7 +149,9 @@ class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
         SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech was recognised"
         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy; please try again"
         SpeechRecognizer.ERROR_SERVER -> "Speech recognition service failed"
-        else -> "Speech recognition failed"
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "The selected speech language is not supported on this phone"
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Download the selected speech language in the phone's speech settings"
+        else -> "Speech recognition failed (Android error code $this)"
     }
 }
 

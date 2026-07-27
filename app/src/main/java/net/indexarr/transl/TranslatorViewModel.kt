@@ -33,8 +33,13 @@ class TranslatorViewModel(
     fun reverseDirection() { direction = direction.reversed() }
     fun openSettings() { showSettings = true }
     fun closeSettings() { showSettings = false }
-    fun saveOnlineSettings(apiKey: String, model: String, speechRate: Float) {
-        onlineSettingsStore?.save(apiKey, model, speechRate)
+    fun saveOnlineSettings(
+        apiKey: String,
+        model: String,
+        speechRate: Float,
+        allowDeviceSpeechService: Boolean,
+    ) {
+        onlineSettingsStore?.save(apiKey, model, speechRate, allowDeviceSpeechService)
         onlineSettings = onlineSettingsStore?.load() ?: OnlineTranslationSettings("")
         speechSynthesizer.setSpeechRate(onlineSettings.speechRate)
         showSettings = false
@@ -74,6 +79,7 @@ class TranslatorViewModel(
         state = ConversationState.Listening
         speechRecognizer.start(
             language = direction.source,
+            allowDeviceSpeechService = onlineSettings.allowDeviceSpeechService,
             onPartialTranscript = ::updateDraft,
             onFinalTranscript = { transcript ->
                 updateDraft(transcript)
@@ -147,6 +153,7 @@ object NoOpSpeechSynthesizer : SpeechSynthesizer {
 object NoOpSpeechRecognizer : SpeechRecognizerPort {
     override fun start(
         language: Language,
+        allowDeviceSpeechService: Boolean,
         onPartialTranscript: (String) -> Unit,
         onFinalTranscript: (String) -> Unit,
         onError: (String) -> Unit,

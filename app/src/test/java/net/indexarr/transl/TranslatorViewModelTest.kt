@@ -55,9 +55,9 @@ class TranslatorViewModelTest {
         val store = InMemorySettingsStore()
         val viewModel = TranslatorViewModel(onlineSettingsStore = store)
 
-        viewModel.saveOnlineSettings("key", "model-id", 1.25f)
+        viewModel.saveOnlineSettings("key", "model-id", 1.25f, allowDeviceSpeechService = true)
 
-        assertEquals(OnlineTranslationSettings("key", "model-id", 1.25f), viewModel.onlineSettings)
+        assertEquals(OnlineTranslationSettings("key", "model-id", 1.25f, true), viewModel.onlineSettings)
         assertFalse(viewModel.showSettings)
     }
 
@@ -69,7 +69,7 @@ class TranslatorViewModelTest {
             cloudService = SuccessfulCloudService,
             onlineSettingsStore = store,
         )
-        viewModel.saveOnlineSettings("key", "model-id", 1.0f)
+        viewModel.saveOnlineSettings("key", "model-id", 1.0f, allowDeviceSpeechService = false)
         viewModel.updateDraft("Guten Morgen")
         viewModel.translateDraft()
         viewModel.openSettings()
@@ -152,8 +152,13 @@ class TranslatorViewModelTest {
     private class InMemorySettingsStore : OnlineTranslationSettingsStore {
         private var settings = OnlineTranslationSettings("")
         override fun load() = settings
-        override fun save(apiKey: String, model: String, speechRate: Float) {
-            settings = OnlineTranslationSettings(apiKey, model, speechRate)
+        override fun save(
+            apiKey: String,
+            model: String,
+            speechRate: Float,
+            allowDeviceSpeechService: Boolean,
+        ) {
+            settings = OnlineTranslationSettings(apiKey, model, speechRate, allowDeviceSpeechService)
         }
         override fun clear() { settings = OnlineTranslationSettings("") }
     }
@@ -164,6 +169,7 @@ class TranslatorViewModelTest {
 
         override fun start(
             language: Language,
+            allowDeviceSpeechService: Boolean,
             onPartialTranscript: (String) -> Unit,
             onFinalTranscript: (String) -> Unit,
             onError: (String) -> Unit,

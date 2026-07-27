@@ -24,7 +24,7 @@ The application has no OpenAI key and must never contain one. Online translation
 ANDROID_HOME=/opt/android-sdk ./gradlew assembleDebug
 ```
 
-Use Android Studio's device/emulator support to install the produced debug APK. Before online translation, enter your gateway API key through **Settings**. The initial model is `gpt-5.4-mini`, and Settings keeps it editable if you prefer another supported gateway model. Speech input uses the device's recognizer with an offline preference; install German and English offline speech recognition models in the device's speech settings when supported.
+Use Android Studio's device/emulator support to install the produced debug APK. Before online translation, enter your gateway API key through **Settings**. The initial model is `gpt-5.4-mini`, and Settings keeps it editable if you prefer another supported gateway model. Speech input uses Android's dedicated on-device recognizer when it is available. If it is not, Settings offers an explicitly labelled opt-in to the phone's normal speech service, which may send microphone audio to its provider.
 
 ## Provider choices
 

@@ -22,6 +22,7 @@ data class OnlineTranslationSettings(
     val apiKey: String,
     val model: String = DEFAULT_MODEL,
     val speechRate: Float = DEFAULT_SPEECH_RATE,
+    val allowDeviceSpeechService: Boolean = false,
 ) {
     val isComplete: Boolean get() = apiKey.isNotBlank() && model.isNotBlank()
 
@@ -33,7 +34,7 @@ data class OnlineTranslationSettings(
 
 interface OnlineTranslationSettingsStore {
     fun load(): OnlineTranslationSettings
-    fun save(apiKey: String, model: String, speechRate: Float)
+    fun save(apiKey: String, model: String, speechRate: Float, allowDeviceSpeechService: Boolean)
     fun clear()
 }
 
@@ -48,13 +49,20 @@ class EncryptedOnlineTranslationSettingsStore(context: Context) : OnlineTranslat
         apiKey = preferences.getString(ENCRYPTED_API_KEY, null)?.let(::decrypt).orEmpty(),
         model = preferences.getString(MODEL, OnlineTranslationSettings.DEFAULT_MODEL).orEmpty(),
         speechRate = preferences.getFloat(SPEECH_RATE, OnlineTranslationSettings.DEFAULT_SPEECH_RATE),
+        allowDeviceSpeechService = preferences.getBoolean(ALLOW_DEVICE_SPEECH_SERVICE, false),
     )
 
-    override fun save(apiKey: String, model: String, speechRate: Float) {
+    override fun save(
+        apiKey: String,
+        model: String,
+        speechRate: Float,
+        allowDeviceSpeechService: Boolean,
+    ) {
         preferences.edit()
             .putString(ENCRYPTED_API_KEY, apiKey.takeIf(String::isNotBlank)?.let(::encrypt))
             .putString(MODEL, model.trim())
             .putFloat(SPEECH_RATE, speechRate.coerceIn(MIN_SPEECH_RATE, MAX_SPEECH_RATE))
+            .putBoolean(ALLOW_DEVICE_SPEECH_SERVICE, allowDeviceSpeechService)
             .apply()
     }
 
@@ -102,6 +110,7 @@ class EncryptedOnlineTranslationSettingsStore(context: Context) : OnlineTranslat
         const val ENCRYPTED_API_KEY = "encrypted_api_key"
         const val MODEL = "model"
         const val SPEECH_RATE = "speech_rate"
+        const val ALLOW_DEVICE_SPEECH_SERVICE = "allow_device_speech_service"
         const val KEY_ALIAS = "transl_online_translation_key"
         const val ANDROID_KEY_STORE = "AndroidKeyStore"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
