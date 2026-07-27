@@ -194,9 +194,9 @@ private fun OnlineSettingsDialog(
                         onCheckedChange = { allowDeviceSpeechService = it },
                     )
                     Column {
-                        Text("Use phone speech service if offline speech is unavailable")
+                        Text("Use phone speech service instead of on-device recognition")
                         Text(
-                            "This may send microphone audio to your phone's speech provider.",
+                            "Use this if on-device recognition fails. It may send microphone audio to your phone's speech provider.",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }

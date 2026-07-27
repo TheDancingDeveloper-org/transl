@@ -54,8 +54,8 @@ interface SpeechRecognizerPort {
 
 /**
  * Uses Android's dedicated on-device recognizer when one is installed. A caller can explicitly
- * opt into the phone's regular speech service when an on-device recognizer is unavailable; that
- * service may send microphone audio to its provider.
+ * select the phone's regular speech service when on-device recognition fails; that service may
+ * send microphone audio to its provider.
  */
 class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
     private val appContext = context.applicationContext
@@ -105,6 +105,11 @@ class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
         allowDeviceSpeechService: Boolean,
         onError: (String) -> Unit,
     ): SpeechRecognizer? {
+        // This is an explicit user choice, not just a last-resort branch. Some devices claim an
+        // on-device recognizer is available but reject a language as soon as listening starts.
+        if (allowDeviceSpeechService && SpeechRecognizer.isRecognitionAvailable(appContext)) {
+            return SpeechRecognizer.createSpeechRecognizer(appContext)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)
         ) {
@@ -113,9 +118,6 @@ class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
                     onError("The installed on-device speech recognizer could not start")
                     null
                 }
-        }
-        if (allowDeviceSpeechService && SpeechRecognizer.isRecognitionAvailable(appContext)) {
-            return SpeechRecognizer.createSpeechRecognizer(appContext)
         }
         onError(
             "On-device speech recognition is unavailable. Enable “Use phone speech service” in " +
