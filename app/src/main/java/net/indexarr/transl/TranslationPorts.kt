@@ -1,0 +1,207 @@
+package net.indexarr.transl
+
+import android.content.Context
+import android.content.Intent
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.TranslatorOptions
+import com.google.mlkit.nl.translate.Translation
+import kotlinx.coroutines.tasks.await
+import java.util.Locale
+
+/**
+ * Device implementations may use sherpa-onnx/Whisper and ML Kit downloaded models.
+ * This interface keeps model/runtime selection outside the UI.
+ */
+interface LocalTranslationEngine {
+    suspend fun translate(text: String, direction: TranslationDirection): String
+}
+
+/**
+ * A server-owned API boundary. Never ship an OpenAI API key in the Android APK.
+ *
+ * The cloud service is attempted first when cloud-preferred mode is selected. Implementations
+ * must use a user or device session obtained outside this interface, never an OpenAI API key.
+ */
+interface CloudTranslationService {
+    suspend fun translate(text: String, direction: TranslationDirection): CloudTranslationResult
+}
+
+interface SpeechSynthesizer {
+    fun speak(text: String, language: Language)
+    fun setSpeechRate(rate: Float)
+    fun stop()
+    fun shutdown() = Unit
+}
+
+interface SpeechRecognizerPort {
+    fun start(
+        language: Language,
+        onPartialTranscript: (String) -> Unit,
+        onFinalTranscript: (String) -> Unit,
+        onError: (String) -> Unit,
+    )
+    fun stop()
+    fun cancel()
+    fun destroy() = Unit
+}
+
+/**
+ * Uses Android's installed speech recognition service and explicitly prefers on-device results.
+ * The device may still report that no offline recognizer is available; callers receive that as a
+ * recoverable error rather than silently recording or uploading audio themselves.
+ */
+class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
+    private val appContext = context.applicationContext
+    private var recognizer: SpeechRecognizer? = null
+
+    override fun start(
+        language: Language,
+        onPartialTranscript: (String) -> Unit,
+        onFinalTranscript: (String) -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+            onError("No speech recognizer is available on this device")
+            return
+        }
+        recognizer?.destroy()
+        recognizer = SpeechRecognizer.createSpeechRecognizer(appContext).apply {
+            setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: android.os.Bundle?) = Unit
+                override fun onBeginningOfSpeech() = Unit
+                override fun onRmsChanged(rmsdB: Float) = Unit
+                override fun onBufferReceived(buffer: ByteArray?) = Unit
+                override fun onEndOfSpeech() = Unit
+                override fun onEvent(eventType: Int, params: android.os.Bundle?) = Unit
+
+                override fun onError(error: Int) {
+                    onError(error.message())
+                }
+
+                override fun onPartialResults(partialResults: android.os.Bundle?) {
+                    partialResults?.bestTranscript()?.let(onPartialTranscript)
+                }
+
+                override fun onResults(results: android.os.Bundle?) {
+                    results?.bestTranscript()?.let(onFinalTranscript)
+                        ?: onError("No speech was recognised")
+                }
+            })
+            startListening(
+                Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE, language.localeTag)
+                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language.localeTag)
+                    .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                    .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1),
+            )
+        }
+    }
+
+    override fun stop() {
+        recognizer?.stopListening()
+    }
+
+    override fun cancel() {
+        recognizer?.cancel()
+    }
+
+    override fun destroy() {
+        recognizer?.destroy()
+        recognizer = null
+    }
+
+    private fun android.os.Bundle.bestTranscript(): String? =
+        getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()?.takeIf(String::isNotEmpty)
+
+    private fun Int.message(): String = when (this) {
+        SpeechRecognizer.ERROR_AUDIO -> "Microphone audio could not be read"
+        SpeechRecognizer.ERROR_CLIENT -> "Speech recognition was cancelled"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is needed for speech recognition"
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+            "Offline speech recognition is unavailable on this device"
+        SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech was recognised"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy; please try again"
+        SpeechRecognizer.ERROR_SERVER -> "Speech recognition service failed"
+        else -> "Speech recognition failed"
+    }
+}
+
+object PlaceholderLocalTranslationEngine : LocalTranslationEngine {
+    override suspend fun translate(text: String, direction: TranslationDirection): String =
+        "[Install local translation model] $text"
+}
+
+/**
+ * Downloads the small language-pair model on first use, then translates entirely on-device.
+ * If the model is not already downloaded, this can only become the offline backup after that
+ * first download has completed.
+ */
+class MlKitLocalTranslationEngine : LocalTranslationEngine {
+    override suspend fun translate(text: String, direction: TranslationDirection): String {
+        val options = TranslatorOptions.Builder()
+            .setSourceLanguage(direction.source.mlKitCode())
+            .setTargetLanguage(direction.target.mlKitCode())
+            .build()
+        val translator = Translation.getClient(options)
+        return try {
+            translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
+            translator.translate(text).await()
+        } finally {
+            translator.close()
+        }
+    }
+
+    private fun Language.mlKitCode(): String = when (this) {
+        Language.GERMAN -> TranslateLanguage.GERMAN
+        Language.ENGLISH -> TranslateLanguage.ENGLISH
+    }
+}
+
+object UnconfiguredCloudTranslationService : CloudTranslationService {
+    override suspend fun translate(
+        text: String,
+        direction: TranslationDirection,
+    ): CloudTranslationResult = CloudTranslationResult.Failure("Online translation is not configured")
+}
+
+/** Uses the device's configured TextToSpeech engine; no speech leaves the app by design. */
+class AndroidSpeechSynthesizer(context: Context) : SpeechSynthesizer {
+    private var ready = false
+    private val textToSpeech = TextToSpeech(context.applicationContext) { status ->
+        ready = status == TextToSpeech.SUCCESS
+    }
+
+    override fun speak(text: String, language: Language) {
+        if (!ready || text.isBlank()) return
+
+        val locale = Locale.forLanguageTag(language.localeTag)
+        if (textToSpeech.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE) {
+            textToSpeech.language = locale
+            textToSpeech.speak(text, TextToSpeech.QUEUE_FLUSH, null, "translation-result")
+        }
+    }
+
+    override fun stop() {
+        textToSpeech.stop()
+    }
+
+    override fun setSpeechRate(rate: Float) {
+        textToSpeech.setSpeechRate(rate.coerceIn(MIN_SPEECH_RATE, MAX_SPEECH_RATE))
+    }
+
+    override fun shutdown() {
+        textToSpeech.stop()
+        textToSpeech.shutdown()
+    }
+
+    private companion object {
+        const val MIN_SPEECH_RATE = 0.5f
+        const val MAX_SPEECH_RATE = 2.0f
+    }
+}
