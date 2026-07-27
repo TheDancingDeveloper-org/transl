@@ -1,22 +1,45 @@
 # TransI — online-first German ↔ English conversation translator
 
-An Android-only, single-user translation app designed for a family conversation:
+An Android-only, single-user German ↔ English conversation translator for turn-based family conversations.
 
 ```text
-microphone → local ASR → authenticated translation service → text + local TTS
-                               └→ on-device German/English translation when unavailable
+microphone → Android speech recognizer → authenticated translation service → text + device TTS
+                                             └→ on-device German/English translation when unavailable
 ```
 
 The application has no OpenAI key and must never contain one. Online translation is a deliberately separate interface that calls an authenticated service you operate. The device falls back to its local translator when that service is unavailable, times out, or returns an error.
 
-## Current scaffold
+## What it does today
 
-- Kotlin + Jetpack Compose Android app (min Android 8 / API 26)
-- Direction switching, online-first/offline-only selection, transcript input and result display
-- Model-independent interfaces for online translation, local fallback, and speech playback
-- Press-and-hold microphone input through Android speech recognition, preferring installed offline recognition models
-- An ML Kit on-device translation backup, downloading its language pair on first use
-- Runtime online-provider settings: the gateway URL is configured in code and the API key is encrypted with Android Keystore on the device
+- Kotlin + Jetpack Compose Android app (Android 8 / API 26 or newer).
+- Direction switch, editable transcript, online-first or offline-only routing, result replay/copy, and session-only history.
+- Push-to-talk recognition with two explicit choices:
+  - **On-device recognition** (default), where Android provides a compatible local recognizer.
+  - **Phone speech service**, selected in Settings when on-device recognition fails. This may send microphone audio to the phone’s configured provider.
+- ML Kit on-device German/English translation backup. Its language-pair model downloads on first use.
+- Android Text-to-Speech, with `de-DE` or `en-US` selected to match the result language.
+- Runtime API key storage encrypted by Android Keystore; no key is packaged with the app.
+
+## Install and set up
+
+1. Download the latest `app-debug.apk` from [GitHub Releases](https://github.com/TheDancingDeveloper-org/transl/releases).
+2. On the phone, allow the browser or file manager that downloaded it to install unknown apps, then install the APK. New versions can be installed over earlier versions from this project.
+3. Open **Settings** and enter the API key. The default online model is `gpt-5.4-mini`; change it only if your gateway supports a different model ID.
+4. Hold **Hold to speak** while speaking, then release. Review or edit the transcript before pressing **Translate**.
+
+The application requests microphone permission the first time it starts. If permission was denied, enable it under the Android app permissions screen and reopen the app.
+
+## Speech recognition setup and troubleshooting
+
+Android’s language list and its on-device speech-recognition models are separate system features. Adding German or English as a phone language does **not** guarantee the phone provides an offline recognizer for it.
+
+The default recognition mode uses Android’s dedicated on-device recognizer. If tapping the microphone immediately reports that on-device speech recognition is unavailable, or that the language is not installed:
+
+1. Look in the phone’s **Language & input**, **Speech services**, or **On-device speech recognition** settings and download German and English recognition data if the phone provides this option.
+2. If your phone does not offer compatible on-device recognition, open the app’s **Settings** and enable **Use phone speech service instead of on-device recognition**.
+3. Save Settings and try again. This option intentionally selects the phone’s normal recognizer; depending on the manufacturer and service, that recognizer may use the network and may send microphone audio to its provider.
+
+If speech recognition still fails, the error message includes the Android cause where the platform exposes it. Typing directly into the transcript box remains a fully supported fallback.
 
 ## Build
 
@@ -24,24 +47,25 @@ The application has no OpenAI key and must never contain one. Online translation
 ANDROID_HOME=/opt/android-sdk ./gradlew assembleDebug
 ```
 
-Use Android Studio's device/emulator support to install the produced debug APK. Before online translation, enter your gateway API key through **Settings**. The initial model is `gpt-5.4-mini`, and Settings keeps it editable if you prefer another supported gateway model. Speech input uses Android's dedicated on-device recognizer by default. Settings can explicitly switch to the phone's normal speech service if on-device recognition fails; that service may send microphone audio to its provider.
+The release asset is a debug-signed APK intended for direct sideloading. It is not distributed through Google Play.
 
 ## Provider choices
 
 | Concern | First implementation | Why |
 | --- | --- | --- |
-| Voice activity detection | Silero VAD through sherpa-onnx | Filters silence and provides usable utterance boundaries. |
-| ASR | Android speech recognizer with offline preference; sherpa-onnx/Whisper remains the upgrade path | Gives the first release microphone input without embedding a large model. |
+| Voice activity detection | Android speech recognizer | The platform service currently owns utterance boundaries. |
+| ASR | Android on-device recognizer, with explicit phone-service fallback | Gives the first release microphone input without embedding a large model. |
 | Translation | ML Kit on-device translation (`de` / `en`) | Simple Android delivery and downloadable language models. |
 | TTS | Android `TextToSpeech` with offline downloaded voices | No bundled voice model initially; works with phone accessibility settings. |
-| Online translation | Your authenticated proxy → OpenAI Responses API | Preferred path; keeps the API key off the device. |
+| Online translation | Configured OpenAI-compatible gateway | Preferred path; the credential is entered after installation, not bundled. |
 
 ML Kit translation is intentionally the initial local translator, not a claim of best linguistic quality. We will measure it with actual family phrases before adding a larger local NMT model.
 
 ## Privacy and cloud behaviour
 
 - Default is **Online first, offline backup**. Users can choose **Offline only** before translating.
-- Online translation sends only the finished source transcript and language direction—not continuous microphone audio—unless a future setting explicitly changes that.
+- Online translation sends only the finished source transcript and direction—not continuous microphone audio.
+- On-device speech recognition keeps microphone audio on-device to the extent guaranteed by the installed Android recognition service. Enabling the explicit **phone speech service** fallback may send audio to that service’s provider.
 - Do not log transcripts on the proxy by default.
 - The app visibly labels online results and local fallback results, and remains usable without a network connection once offline models are installed.
 - Recent translations are kept only in memory for the current app session. **Delete all local app data** clears the encrypted provider credential, settings, transcript, result, and session history.
@@ -50,6 +74,6 @@ ML Kit translation is intentionally the initial local translator, not a claim of
 
 The app calls the OpenAI-compatible Chat Completions endpoint at `https://api.theclawbay.com/v1/chat/completions`. Its base URL is intentionally not a secret. The API key is entered after install in **Settings** and encrypted with an Android Keystore key; it is not kept in source code, Gradle configuration, Android resources, or the APK.
 
-The gateway must accept `POST /chat/completions` with a bearer credential, `model`, and chat `messages`, returning the standard `choices[0].message.content` response. Enter the gateway's exact model ID in Settings; the base URL alone does not establish it.
+The gateway must accept `POST /chat/completions` with a bearer credential, `model`, and chat `messages`, returning the standard `choices[0].message.content` response. The app defaults to `gpt-5.4-mini`, which can be changed in Settings.
 
 See [PLAN.md](PLAN.md) for the staged implementation plan and acceptance criteria.

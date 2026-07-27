@@ -22,17 +22,17 @@ One Android user, German ↔ English, turn-based conversation flow. The first re
 ## Phase 1 — online-first vertical slice with offline backup
 
 1. [x] Create the authenticated translation client, including a bounded request timeout and encrypted runtime credential storage. The gateway model default is `gpt-5.4-mini` and remains editable.
-2. [x] Integrate press-and-hold speech input using Android's recognizer with an explicit offline preference. A bundled German/English Whisper model remains a quality upgrade.
+2. [x] Integrate press-and-hold speech input using Android's dedicated on-device recognizer, with an explicit opt-in to the phone speech service when local recognition fails. A bundled German/English Whisper model remains a quality upgrade.
 3. [x] Add push-to-talk recording through the recognizer; the recognizer owns the device audio sample rate and utterance boundary.
 4. [x] Replace the local translation placeholder with ML Kit downloaded German/English models.
 5. [x] Add Android `TextToSpeech`, preferring installed offline voices and correctly selecting `de-DE` / `en-US`.
-6. Add online/offline availability, model download state, clear failures, and retry controls.
+6. [x] Add clear online/offline speech availability failures, an explicit privacy-labelled phone-service fallback, and retry by press-to-talk. ML Kit model download progress remains to be surfaced.
 
 **Done when:** when online, a user can speak a 5–15 second German or English phrase, inspect/correct its transcript, translate it through their authenticated service, and replay the result. With airplane mode enabled, the same flow uses downloaded offline models.
 
 ## Phase 2 — conversation-quality UX
 
-1. [x] Make the microphone control press-and-hold with live listening state and cancel.
+1. [x] Make the microphone control press-and-hold with live listening state and clear failures.
 2. Pause recognition during speaker output; support headset/Bluetooth routing.
 3. [x] Add transcript editing before translation, replay, copy, and a local-only recent-history list.
 4. [x] Add a settings screen for speech rate, online model, and data deletion. Direction remains on the main screen.
@@ -42,11 +42,11 @@ One Android user, German ↔ English, turn-based conversation flow. The first re
 
 ## Phase 3 — authenticated translation service
 
-1. Create a small authenticated proxy you control; store the OpenAI key only there.
-2. Define `POST /v1/translate` accepting `{ text, sourceLanguage, targetLanguage }` and returning a corrected translation plus model metadata.
-3. Implement `CloudTranslationService`, timeouts, authentication, and graceful local fallback.
-4. Use a text translation prompt that preserves meaning, names, tone, and uncertainty; do not invent context.
-5. Add a cloud-use indicator, request size cap, and test fixture/evaluation phrases.
+1. [x] Use the configured OpenAI-compatible gateway at `https://api.theclawbay.com/v1/chat/completions`; the provider credential is entered after install and encrypted on-device.
+2. [x] Use the standard Chat Completions request/response contract with a user-selectable model.
+3. [x] Implement `CloudTranslationService`, bounded connection/read timeouts, runtime authentication, and graceful local fallback.
+4. [x] Use a translation-only prompt that preserves meaning, names, tone, and uncertainty.
+5. [x] Add an online-result indicator and a local-fallback reason. Request size limits and a formal evaluation fixture remain future work.
 
 **Done when:** online-first translation works through the authenticated service, an offline device remains functional, and no API key appears in the APK, Git history, build logs, or Android resources.
 
