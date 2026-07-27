@@ -28,6 +28,8 @@ sealed interface ConversationState {
     data object Ready : ConversationState
     data object Listening : ConversationState
     data object Transcribing : ConversationState
+    data object Translating : ConversationState
+    data object Speaking : ConversationState
     data class Failure(val message: String) : ConversationState
 }
 
@@ -43,4 +45,5 @@ data class TranslationResult(
     val direction: TranslationDirection,
     val origin: TranslationOrigin,
     val offlineFallbackReason: String? = null,
+    val speakerName: String = direction.source.label,
 )

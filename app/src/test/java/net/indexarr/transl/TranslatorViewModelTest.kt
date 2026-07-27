@@ -55,9 +55,20 @@ class TranslatorViewModelTest {
         val store = InMemorySettingsStore()
         val viewModel = TranslatorViewModel(onlineSettingsStore = store)
 
-        viewModel.saveOnlineSettings("key", "model-id", 1.25f, allowDeviceSpeechService = true)
+        viewModel.saveOnlineSettings(
+            "key",
+            "model-id",
+            1.25f,
+            allowDeviceSpeechService = true,
+            autoSpeak = true,
+            germanSpeakerName = "Anna",
+            englishSpeakerName = "Ben",
+        )
 
-        assertEquals(OnlineTranslationSettings("key", "model-id", 1.25f, true), viewModel.onlineSettings)
+        assertEquals(
+            OnlineTranslationSettings("key", "model-id", 1.25f, true, true, "Anna", "Ben"),
+            viewModel.onlineSettings,
+        )
         assertFalse(viewModel.showSettings)
     }
 
@@ -69,7 +80,15 @@ class TranslatorViewModelTest {
             cloudService = SuccessfulCloudService,
             onlineSettingsStore = store,
         )
-        viewModel.saveOnlineSettings("key", "model-id", 1.0f, allowDeviceSpeechService = false)
+        viewModel.saveOnlineSettings(
+            "key",
+            "model-id",
+            1.0f,
+            allowDeviceSpeechService = false,
+            autoSpeak = false,
+            germanSpeakerName = "German speaker",
+            englishSpeakerName = "English speaker",
+        )
         viewModel.updateDraft("Guten Morgen")
         viewModel.translateDraft()
         viewModel.openSettings()
@@ -129,6 +148,63 @@ class TranslatorViewModelTest {
         assertEquals(ConversationState.Failure("No speech was recognised"), viewModel.state)
     }
 
+    @Test
+    fun liveModeTranslatesATurnAttributesItAndListensForTheOtherLanguage() = runTest {
+        val recognizer = FakeSpeechRecognizer()
+        val store = InMemorySettingsStore(
+            OnlineTranslationSettings(
+                apiKey = "key",
+                germanSpeakerName = "Anna",
+                englishSpeakerName = "Ben",
+            ),
+        )
+        val viewModel = TranslatorViewModel(
+            localEngine = FixedLocalEngine,
+            cloudService = SuccessfulCloudService,
+            speechRecognizer = recognizer,
+            onlineSettingsStore = store,
+        )
+        viewModel.onMicrophonePermissionResult(true)
+
+        viewModel.startLiveMode {}
+        recognizer.finish("Guten Morgen")
+        viewModel.translateLiveTranscript()
+
+        assertTrue(viewModel.liveMode)
+        assertEquals("Anna", viewModel.history.single().speakerName)
+        assertEquals(Language.ENGLISH, viewModel.direction.source)
+        assertEquals(listOf(Language.GERMAN, Language.ENGLISH), recognizer.startedLanguages)
+        assertEquals(ConversationState.Listening, viewModel.state)
+    }
+
+    @Test
+    fun autoSpeakFinishesBeforeLiveModeReopensTheMicrophone() = runTest {
+        val recognizer = FakeSpeechRecognizer()
+        val synthesizer = CompletingSpeechSynthesizer()
+        val store = InMemorySettingsStore(OnlineTranslationSettings(apiKey = "key", autoSpeak = true))
+        val viewModel = TranslatorViewModel(
+            localEngine = FixedLocalEngine,
+            cloudService = SuccessfulCloudService,
+            speechSynthesizer = synthesizer,
+            speechRecognizer = recognizer,
+            onlineSettingsStore = store,
+        )
+        viewModel.onMicrophonePermissionResult(true)
+
+        viewModel.startLiveMode {}
+        recognizer.finish("Guten Morgen")
+        viewModel.translateLiveTranscript()
+
+        assertEquals(ConversationState.Speaking, viewModel.state)
+        assertEquals(1, recognizer.startedLanguages.size)
+        assertEquals("Good morning", synthesizer.spokenText)
+
+        synthesizer.finish()
+
+        assertEquals(ConversationState.Listening, viewModel.state)
+        assertEquals(listOf(Language.GERMAN, Language.ENGLISH), recognizer.startedLanguages)
+    }
+
     private object FixedLocalEngine : LocalTranslationEngine {
         override suspend fun translate(text: String, direction: TranslationDirection) = "local: $text"
     }
@@ -149,16 +225,28 @@ class TranslatorViewModelTest {
         }
     }
 
-    private class InMemorySettingsStore : OnlineTranslationSettingsStore {
-        private var settings = OnlineTranslationSettings("")
+    private class InMemorySettingsStore(
+        private var settings: OnlineTranslationSettings = OnlineTranslationSettings(""),
+    ) : OnlineTranslationSettingsStore {
         override fun load() = settings
         override fun save(
             apiKey: String,
             model: String,
             speechRate: Float,
             allowDeviceSpeechService: Boolean,
+            autoSpeak: Boolean,
+            germanSpeakerName: String,
+            englishSpeakerName: String,
         ) {
-            settings = OnlineTranslationSettings(apiKey, model, speechRate, allowDeviceSpeechService)
+            settings = OnlineTranslationSettings(
+                apiKey,
+                model,
+                speechRate,
+                allowDeviceSpeechService,
+                autoSpeak,
+                germanSpeakerName,
+                englishSpeakerName,
+            )
         }
         override fun clear() { settings = OnlineTranslationSettings("") }
     }
@@ -166,14 +254,17 @@ class TranslatorViewModelTest {
     private class FakeSpeechRecognizer : SpeechRecognizerPort {
         private var onFinalTranscript: ((String) -> Unit)? = null
         private var onError: ((String) -> Unit)? = null
+        val startedLanguages = mutableListOf<Language>()
 
         override fun start(
             language: Language,
             allowDeviceSpeechService: Boolean,
+            continuous: Boolean,
             onPartialTranscript: (String) -> Unit,
             onFinalTranscript: (String) -> Unit,
             onError: (String) -> Unit,
         ) {
+            startedLanguages += language
             this.onFinalTranscript = onFinalTranscript
             this.onError = onError
         }
@@ -182,5 +273,19 @@ class TranslatorViewModelTest {
         override fun cancel() = Unit
         fun finish(transcript: String) = requireNotNull(onFinalTranscript).invoke(transcript)
         fun fail(message: String) = requireNotNull(onError).invoke(message)
+    }
+
+    private class CompletingSpeechSynthesizer : SpeechSynthesizer {
+        var spokenText = ""
+        private var onDone: (() -> Unit)? = null
+
+        override fun speak(text: String, language: Language, onDone: () -> Unit) {
+            spokenText = text
+            this.onDone = onDone
+        }
+
+        override fun setSpeechRate(rate: Float) = Unit
+        override fun stop() = Unit
+        fun finish() = requireNotNull(onDone).invoke()
     }
 }

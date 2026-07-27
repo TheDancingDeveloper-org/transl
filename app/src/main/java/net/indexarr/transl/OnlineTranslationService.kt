@@ -23,6 +23,9 @@ data class OnlineTranslationSettings(
     val model: String = DEFAULT_MODEL,
     val speechRate: Float = DEFAULT_SPEECH_RATE,
     val allowDeviceSpeechService: Boolean = false,
+    val autoSpeak: Boolean = false,
+    val germanSpeakerName: String = "German speaker",
+    val englishSpeakerName: String = "English speaker",
 ) {
     val isComplete: Boolean get() = apiKey.isNotBlank() && model.isNotBlank()
 
@@ -34,7 +37,15 @@ data class OnlineTranslationSettings(
 
 interface OnlineTranslationSettingsStore {
     fun load(): OnlineTranslationSettings
-    fun save(apiKey: String, model: String, speechRate: Float, allowDeviceSpeechService: Boolean)
+    fun save(
+        apiKey: String,
+        model: String,
+        speechRate: Float,
+        allowDeviceSpeechService: Boolean,
+        autoSpeak: Boolean,
+        germanSpeakerName: String,
+        englishSpeakerName: String,
+    )
     fun clear()
 }
 
@@ -50,6 +61,11 @@ class EncryptedOnlineTranslationSettingsStore(context: Context) : OnlineTranslat
         model = preferences.getString(MODEL, OnlineTranslationSettings.DEFAULT_MODEL).orEmpty(),
         speechRate = preferences.getFloat(SPEECH_RATE, OnlineTranslationSettings.DEFAULT_SPEECH_RATE),
         allowDeviceSpeechService = preferences.getBoolean(ALLOW_DEVICE_SPEECH_SERVICE, false),
+        autoSpeak = preferences.getBoolean(AUTO_SPEAK, false),
+        germanSpeakerName = preferences.getString(GERMAN_SPEAKER_NAME, null)
+            ?.takeIf(String::isNotBlank) ?: "German speaker",
+        englishSpeakerName = preferences.getString(ENGLISH_SPEAKER_NAME, null)
+            ?.takeIf(String::isNotBlank) ?: "English speaker",
     )
 
     override fun save(
@@ -57,12 +73,18 @@ class EncryptedOnlineTranslationSettingsStore(context: Context) : OnlineTranslat
         model: String,
         speechRate: Float,
         allowDeviceSpeechService: Boolean,
+        autoSpeak: Boolean,
+        germanSpeakerName: String,
+        englishSpeakerName: String,
     ) {
         preferences.edit()
             .putString(ENCRYPTED_API_KEY, apiKey.takeIf(String::isNotBlank)?.let(::encrypt))
             .putString(MODEL, model.trim())
             .putFloat(SPEECH_RATE, speechRate.coerceIn(MIN_SPEECH_RATE, MAX_SPEECH_RATE))
             .putBoolean(ALLOW_DEVICE_SPEECH_SERVICE, allowDeviceSpeechService)
+            .putBoolean(AUTO_SPEAK, autoSpeak)
+            .putString(GERMAN_SPEAKER_NAME, germanSpeakerName.trim().ifBlank { "German speaker" })
+            .putString(ENGLISH_SPEAKER_NAME, englishSpeakerName.trim().ifBlank { "English speaker" })
             .apply()
     }
 
@@ -111,6 +133,9 @@ class EncryptedOnlineTranslationSettingsStore(context: Context) : OnlineTranslat
         const val MODEL = "model"
         const val SPEECH_RATE = "speech_rate"
         const val ALLOW_DEVICE_SPEECH_SERVICE = "allow_device_speech_service"
+        const val AUTO_SPEAK = "auto_speak"
+        const val GERMAN_SPEAKER_NAME = "german_speaker_name"
+        const val ENGLISH_SPEAKER_NAME = "english_speaker_name"
         const val KEY_ALIAS = "transl_online_translation_key"
         const val ANDROID_KEY_STORE = "AndroidKeyStore"
         const val TRANSFORMATION = "AES/GCM/NoPadding"

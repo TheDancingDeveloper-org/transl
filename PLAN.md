@@ -2,7 +2,7 @@
 
 ## Product boundary
 
-One Android user, German ↔ English, turn-based conversation flow. The first release is **not** simultaneous interpreting: the user taps to speak, sees the recognised source text, then hears the translated result. Online translation through the user's authenticated service is the normal path; on-device translation is the resilient backup and can be selected explicitly for offline-only use.
+One Android device, German ↔ English, utterance-based conversation flow. Live conversation repeatedly captures, translates, and optionally speaks natural turns, but it is **not** overlapping or simultaneous interpreting. Online translation through the user's authenticated service is the normal path; on-device translation is the resilient backup and can be selected explicitly for offline-only use.
 
 ## Phase 0 — foundation (complete)
 
@@ -58,10 +58,19 @@ One Android user, German ↔ English, turn-based conversation flow. The first re
 4. Add unit tests for routing and UI tests for the main translation path.
 5. Sign a private release APK and install it on the target phone.
 
+## Phase 2.5 — continuous conversation uplift (complete)
+
+1. [x] Replace the single-result/recent-history layout with a scrollable, 100-turn conversation timeline.
+2. [x] Add language-side participant names and capture the selected identity on every turn.
+3. [x] Add live mode: recognise a natural utterance, translate it, alternate direction, and resume recognition automatically.
+4. [x] Add user-controlled automatic TTS and wait for playback completion before resuming the live microphone.
+5. [x] Preserve manual transcript editing, push-to-talk, replay, copying, cloud/offline routing, and session-only storage.
+
 ## Decisions deliberately deferred
 
 - Auto language detection
-- Always-on / simultaneous bidirectional translation
+- Simultaneous/overlapping bidirectional interpretation
+- Biometric voice enrollment, diarization, and speaker verification
 - Bundled Piper TTS voices
 - Saving or syncing conversation history
 - Sending audio to a cloud provider

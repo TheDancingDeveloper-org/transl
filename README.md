@@ -1,6 +1,6 @@
 # TransI — online-first German ↔ English conversation translator
 
-An Android-only, single-user German ↔ English conversation translator for turn-based family conversations.
+An Android-only German ↔ English translator designed for long-running, two-person conversations.
 
 ```text
 microphone → Android speech recognizer → authenticated translation service → text + device TTS
@@ -12,7 +12,11 @@ The application has no OpenAI key and must never contain one. Online translation
 ## What it does today
 
 - Kotlin + Jetpack Compose Android app (Android 8 / API 26 or newer).
-- Direction switch, editable transcript, online-first or offline-only routing, result replay/copy, and session-only history.
+- A scrollable conversation timeline with source and translated text grouped into attributed speaker turns.
+- Configurable names for the German- and English-speaking participants.
+- **Live conversation** mode: listen for a natural utterance, translate it, switch to the other language, and immediately listen for the next turn.
+- Optional **Auto voice** mode that speaks every translation and resumes live listening only after playback finishes.
+- Direction switch, editable transcript, online-first or offline-only routing, result replay/copy, and up to 100 session-only conversation turns.
 - Push-to-talk recognition with two explicit choices:
   - **On-device recognition** (default), where Android provides a compatible local recognizer.
   - **Phone speech service**, selected in Settings when on-device recognition fails. This may send microphone audio to the phone’s configured provider.
@@ -25,7 +29,20 @@ The application has no OpenAI key and must never contain one. Online translation
 1. Download the latest `app-debug.apk` from [GitHub Releases](https://github.com/TheDancingDeveloper-org/transl/releases).
 2. On the phone, allow the browser or file manager that downloaded it to install unknown apps, then install the APK. New versions can be installed over earlier versions from this project.
 3. Open **Settings** and enter the API key. The default online model is `gpt-5.4-mini`; change it only if your gateway supports a different model ID.
-4. Hold **Hold to speak** while speaking, then release. Review or edit the transcript before pressing **Translate**.
+4. For a single turn, hold **Hold to speak**, review or edit the transcript, then press **Translate**.
+5. For a flowing two-person exchange, choose the first speaker and press **Start live conversation**. The app translates after each natural pause and alternates between German and English. Turn on **Auto voice** to read each result aloud.
+
+## Live conversation behaviour
+
+Live mode is hands-free after it starts, but is still turn-based rather than simultaneous. Android's speech recognizer decides when an utterance has ended. Transl then translates that completed text and starts a new recognition turn in the other language. When Auto voice is enabled, microphone recognition stays paused while Text-to-Speech is playing so the app does not transcribe its own output.
+
+Use **Swap speaker** if the next person is not the automatically selected language side. The conversation remains in memory only and can be cleared from the main screen.
+
+## Speaker names and voice identity
+
+Settings allows a name to be assigned to each language side, for example Anna for German and Ben for English. Each conversation turn captures that label when it is created.
+
+This is deterministic attribution, not biometric voice identification. Android's current `SpeechRecognizer` API returns transcript text but does not expose speaker embeddings or diarized audio segments to this app. Reliable recognition of a particular enrolled person would require a different audio pipeline with speaker diarization plus voice enrollment/verification, explicit consent, secure embedding storage, and an Unknown/ambiguous result. That is feasible as a later feature, but it should not be presented as reliable identity from the current phone recognizer—especially in noisy rooms, with overlapping speech, or with replayed/imitated voices.
 
 The application requests microphone permission the first time it starts. If permission was denied, enable it under the Android app permissions screen and reopen the app.
 
@@ -64,11 +81,11 @@ ML Kit translation is intentionally the initial local translator, not a claim of
 ## Privacy and cloud behaviour
 
 - Default is **Online first, offline backup**. Users can choose **Offline only** before translating.
-- Online translation sends only the finished source transcript and direction—not continuous microphone audio.
+- Online translation sends only each finished source transcript and direction—not continuous microphone audio. Live mode does not change this translation boundary.
 - On-device speech recognition keeps microphone audio on-device to the extent guaranteed by the installed Android recognition service. Enabling the explicit **phone speech service** fallback may send audio to that service’s provider.
 - Do not log transcripts on the proxy by default.
 - The app visibly labels online results and local fallback results, and remains usable without a network connection once offline models are installed.
-- Recent translations are kept only in memory for the current app session. **Delete all local app data** clears the encrypted provider credential, settings, transcript, result, and session history.
+- Conversation turns are kept only in memory for the current app session. **Delete all local app data** clears the encrypted provider credential, settings, transcript, result, and session history.
 
 ## Online gateway
 

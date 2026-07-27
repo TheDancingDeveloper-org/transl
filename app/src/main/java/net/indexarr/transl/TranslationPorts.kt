@@ -2,17 +2,22 @@ package net.indexarr.transl
 
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.os.Build
+import android.os.Looper
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.TranslatorOptions
 import com.google.mlkit.nl.translate.Translation
 import kotlinx.coroutines.tasks.await
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Device implementations may use sherpa-onnx/Whisper and ML Kit downloaded models.
@@ -33,7 +38,7 @@ interface CloudTranslationService {
 }
 
 interface SpeechSynthesizer {
-    fun speak(text: String, language: Language)
+    fun speak(text: String, language: Language, onDone: () -> Unit = {})
     fun setSpeechRate(rate: Float)
     fun stop()
     fun shutdown() = Unit
@@ -43,6 +48,7 @@ interface SpeechRecognizerPort {
     fun start(
         language: Language,
         allowDeviceSpeechService: Boolean,
+        continuous: Boolean,
         onPartialTranscript: (String) -> Unit,
         onFinalTranscript: (String) -> Unit,
         onError: (String) -> Unit,
@@ -64,6 +70,7 @@ class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
     override fun start(
         language: Language,
         allowDeviceSpeechService: Boolean,
+        continuous: Boolean,
         onPartialTranscript: (String) -> Unit,
         onFinalTranscript: (String) -> Unit,
         onError: (String) -> Unit,
@@ -92,11 +99,18 @@ class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
                 }
             })
             startListening(
-                Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE, language.localeTag)
-                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language.localeTag)
-                    .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1),
+                Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, language.localeTag)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language.localeTag)
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                    if (continuous) {
+                        // These are hints; the installed recognition service still owns the
+                        // utterance boundary and may ignore them.
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_200L)
+                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 700L)
+                    }
+                },
             )
         }
     }
@@ -198,17 +212,38 @@ object UnconfiguredCloudTranslationService : CloudTranslationService {
 /** Uses the device's configured TextToSpeech engine; no speech leaves the app by design. */
 class AndroidSpeechSynthesizer(context: Context) : SpeechSynthesizer {
     private var ready = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val utteranceIds = AtomicLong(0)
+    private val completionCallbacks = ConcurrentHashMap<String, () -> Unit>()
     private val textToSpeech = TextToSpeech(context.applicationContext) { status ->
         ready = status == TextToSpeech.SUCCESS
+    }.apply {
+        setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) = Unit
+            override fun onDone(utteranceId: String?) = complete(utteranceId)
+            @Deprecated("Deprecated in Android")
+            override fun onError(utteranceId: String?) = complete(utteranceId)
+            override fun onError(utteranceId: String?, errorCode: Int) = complete(utteranceId)
+            override fun onStop(utteranceId: String?, interrupted: Boolean) = complete(utteranceId)
+        })
     }
 
-    override fun speak(text: String, language: Language) {
-        if (!ready || text.isBlank()) return
+    override fun speak(text: String, language: Language, onDone: () -> Unit) {
+        if (!ready || text.isBlank()) {
+            mainHandler.post(onDone)
+            return
+        }
 
         val locale = Locale.forLanguageTag(language.localeTag)
         if (textToSpeech.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE) {
             textToSpeech.language = locale
-            textToSpeech.speak(text, TextToSpeech.QUEUE_FLUSH, null, "translation-result")
+            val utteranceId = "translation-${utteranceIds.incrementAndGet()}"
+            completionCallbacks[utteranceId] = onDone
+            if (textToSpeech.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId) == TextToSpeech.ERROR) {
+                complete(utteranceId)
+            }
+        } else {
+            mainHandler.post(onDone)
         }
     }
 
@@ -223,6 +258,12 @@ class AndroidSpeechSynthesizer(context: Context) : SpeechSynthesizer {
     override fun shutdown() {
         textToSpeech.stop()
         textToSpeech.shutdown()
+        completionCallbacks.values.forEach { mainHandler.post(it) }
+        completionCallbacks.clear()
+    }
+
+    private fun complete(utteranceId: String?) {
+        utteranceId?.let(completionCallbacks::remove)?.let { mainHandler.post(it) }
     }
 
     private companion object {

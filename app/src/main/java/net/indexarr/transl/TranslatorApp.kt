@@ -1,37 +1,48 @@
 package net.indexarr.transl
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.Checkbox
-import androidx.compose.runtime.Composable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
@@ -41,108 +52,71 @@ import kotlinx.coroutines.launch
 fun TranslatorApp(viewModel: TranslatorViewModel) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
+    val listState = rememberLazyListState()
     val microphoneInteraction = remember { MutableInteractionSource() }
     val microphonePressed by microphoneInteraction.collectIsPressedAsState()
     var wasMicrophonePressed by remember { mutableStateOf(false) }
-    androidx.compose.runtime.LaunchedEffect(microphonePressed) {
-        if (microphonePressed && !wasMicrophonePressed) {
-            viewModel.beginListening()
-        } else if (!microphonePressed && wasMicrophonePressed) {
-            viewModel.stopListening()
+
+    LaunchedEffect(microphonePressed, viewModel.liveMode) {
+        if (!viewModel.liveMode) {
+            if (microphonePressed && !wasMicrophonePressed) {
+                viewModel.beginListening()
+            } else if (!microphonePressed && wasMicrophonePressed) {
+                viewModel.stopListening()
+            }
         }
         wasMicrophonePressed = microphonePressed
     }
+    LaunchedEffect(viewModel.history.size) {
+        if (viewModel.history.isNotEmpty()) listState.animateScrollToItem(viewModel.history.lastIndex)
+    }
+
     Column(Modifier.fillMaxSize()) {
         TopAppBar(
             title = { Text("Transl") },
             actions = { TextButton(onClick = viewModel::openSettings) { Text("Settings") } },
         )
-        Column(
-            modifier = Modifier.padding(PaddingValues(horizontal = 20.dp, vertical = 12.dp)),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("${viewModel.direction.source.label} → ${viewModel.direction.target.label}",
-                    modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                Button(onClick = viewModel::reverseDirection) { Text("Swap") }
-            }
-            FilterChip(
-                selected = viewModel.mode == ProcessingMode.CLOUD_PREFERRED,
-                onClick = viewModel::toggleMode,
-                label = {
-                    Text(
-                        if (viewModel.mode == ProcessingMode.CLOUD_PREFERRED) {
-                            "Online first (offline backup)"
-                        } else {
-                            "Offline only"
-                        },
+
+        ConversationControls(
+            viewModel = viewModel,
+            onStartLive = {
+                viewModel.startLiveMode { scope.launch { viewModel.translateLiveTranscript() } }
+            },
+        )
+
+        if (viewModel.history.isEmpty()) {
+            EmptyConversation(
+                liveMode = viewModel.liveMode,
+                modifier = Modifier.weight(1f),
+            )
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                item { Spacer(Modifier.height(2.dp)) }
+                items(viewModel.history) { entry ->
+                    ConversationTurn(
+                        entry = entry,
+                        onSpeak = { viewModel.speakTranslation(entry) },
+                        onCopy = { clipboard.setText(AnnotatedString(entry.translatedText)) },
                     )
-                },
-            )
-            if (viewModel.mode == ProcessingMode.CLOUD_PREFERRED && !viewModel.onlineSettings.isComplete) {
-                Text(
-                    "Add an API key in Settings. Until then, translations use the offline backup.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-            OutlinedTextField(
-                value = viewModel.draft,
-                onValueChange = viewModel::updateDraft,
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("Say or type something") },
-                minLines = 4,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(
-                    onClick = {},
-                    interactionSource = microphoneInteraction,
-                ) { Text("Hold to speak") }
-                Button(onClick = { scope.launch { viewModel.translateDraft() } }) { Text("Translate") }
-            }
-            when (val state = viewModel.state) {
-                ConversationState.Listening -> Text("Listening… release when you finish speaking.")
-                ConversationState.Transcribing -> Text("Finishing transcription…")
-                is ConversationState.Failure -> Text(state.message, color = MaterialTheme.colorScheme.error)
-                ConversationState.Ready -> Unit
-            }
-            viewModel.result?.let { result ->
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(result.translatedText, style = MaterialTheme.typography.headlineSmall)
-                        Text(
-                            when (result.origin) {
-                                TranslationOrigin.ONLINE -> "Online result"
-                                TranslationOrigin.OFFLINE -> "Offline result"
-                                TranslationOrigin.OFFLINE_BACKUP -> "Offline backup — ${result.offlineFallbackReason}"
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = viewModel::speakResult) { Text("Speak translation") }
-                            Button(onClick = viewModel::stopSpeaking) { Text("Stop") }
-                            TextButton(onClick = { clipboard.setText(AnnotatedString(result.translatedText)) }) {
-                                Text("Copy")
-                            }
-                        }
-                    }
                 }
-            }
-            if (viewModel.history.isNotEmpty()) {
-                Text("Recent translations", style = MaterialTheme.typography.titleSmall)
-                Column(
-                    modifier = Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    viewModel.history.forEach { entry ->
-                        Text(
-                            "${entry.sourceText} → ${entry.translatedText}",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                }
+                item { Spacer(Modifier.height(4.dp)) }
             }
         }
+
+        Composer(
+            viewModel = viewModel,
+            microphoneInteraction = microphoneInteraction,
+            onTranslate = { scope.launch { viewModel.translateDraft() } },
+        )
     }
+
     if (viewModel.showSettings) {
         OnlineSettingsDialog(
             settings = viewModel.onlineSettings,
@@ -154,24 +128,276 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
 }
 
 @Composable
+private fun ConversationControls(
+    viewModel: TranslatorViewModel,
+    onStartLive: () -> Unit,
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        viewModel.currentSpeakerName(),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "${viewModel.direction.source.label} → ${viewModel.direction.target.label}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                OutlinedButton(
+                    onClick = viewModel::reverseDirection,
+                    enabled = viewModel.state != ConversationState.Translating &&
+                        viewModel.state != ConversationState.Speaking,
+                ) { Text("Swap speaker") }
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = viewModel.mode == ProcessingMode.CLOUD_PREFERRED,
+                    onClick = viewModel::toggleMode,
+                    label = {
+                        Text(if (viewModel.mode == ProcessingMode.CLOUD_PREFERRED) "Online first" else "Offline only")
+                    },
+                )
+                FilterChip(
+                    selected = viewModel.onlineSettings.autoSpeak,
+                    onClick = viewModel::toggleAutoSpeak,
+                    label = { Text("Auto voice") },
+                )
+            }
+            Button(
+                onClick = if (viewModel.liveMode) viewModel::stopLiveMode else onStartLive,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(if (viewModel.liveMode) "Stop live conversation" else "Start live conversation")
+            }
+            if (viewModel.mode == ProcessingMode.CLOUD_PREFERRED && !viewModel.onlineSettings.isComplete) {
+                Text(
+                    "Add an API key in Settings. Until then, translations use the offline backup.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyConversation(liveMode: Boolean, modifier: Modifier = Modifier) {
+    Box(modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                if (liveMode) "The conversation is live" else "Ready for a conversation",
+                style = MaterialTheme.typography.titleLarge,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (liveMode) {
+                    "Speak naturally. Each translated turn will appear here."
+                } else {
+                    "Start live mode for hands-free turns, or hold the microphone for one translation."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ConversationTurn(
+    entry: TranslationResult,
+    onSpeak: () -> Unit,
+    onCopy: () -> Unit,
+) {
+    val alignRight = entry.direction.source == Language.ENGLISH
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = if (alignRight) Arrangement.End else Arrangement.Start,
+    ) {
+        Card(
+            modifier = Modifier.widthIn(max = 560.dp).fillMaxWidth(0.9f),
+            colors = CardDefaults.cardColors(
+                containerColor = if (alignRight) {
+                    MaterialTheme.colorScheme.secondaryContainer
+                } else {
+                    MaterialTheme.colorScheme.primaryContainer
+                },
+            ),
+        ) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                Text(
+                    "${entry.speakerName} · ${entry.direction.source.label}",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(entry.sourceText, style = MaterialTheme.typography.bodyMedium)
+                HorizontalDivider()
+                Text(entry.translatedText, style = MaterialTheme.typography.titleMedium)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        entry.origin.label(entry.offlineFallbackReason),
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                    TextButton(onClick = onSpeak) { Text("Speak") }
+                    TextButton(onClick = onCopy) { Text("Copy") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Composer(
+    viewModel: TranslatorViewModel,
+    microphoneInteraction: MutableInteractionSource,
+    onTranslate: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (viewModel.liveMode) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp)) {
+                    Text(viewModel.state.statusText(true), style = MaterialTheme.typography.labelLarge)
+                    if (viewModel.draft.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(viewModel.draft, style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+            }
+        } else {
+            OutlinedTextField(
+                value = viewModel.draft,
+                onValueChange = viewModel::updateDraft,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Say or type the next turn") },
+                minLines = 2,
+                maxLines = 4,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    onClick = {},
+                    interactionSource = microphoneInteraction,
+                    enabled = viewModel.state != ConversationState.Translating &&
+                        viewModel.state != ConversationState.Speaking,
+                    modifier = Modifier.weight(1f),
+                ) { Text(if (viewModel.state == ConversationState.Listening) "Listening…" else "Hold to speak") }
+                Button(
+                    onClick = onTranslate,
+                    enabled = viewModel.draft.isNotBlank() &&
+                        viewModel.state != ConversationState.Translating &&
+                        viewModel.state != ConversationState.Speaking,
+                    modifier = Modifier.weight(1f),
+                ) { Text("Translate") }
+            }
+            val status = viewModel.state.statusText(false)
+            if (status.isNotEmpty()) {
+                Text(
+                    status,
+                    color = if (viewModel.state is ConversationState.Failure) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+        if (viewModel.history.isNotEmpty()) {
+            TextButton(onClick = viewModel::clearConversation, modifier = Modifier.align(Alignment.End)) {
+                Text("Clear conversation")
+            }
+        }
+    }
+}
+
+@Composable
 private fun OnlineSettingsDialog(
     settings: OnlineTranslationSettings,
     onDismiss: () -> Unit,
-    onSave: (apiKey: String, model: String, speechRate: Float, allowDeviceSpeechService: Boolean) -> Unit,
+    onSave: (
+        apiKey: String,
+        model: String,
+        speechRate: Float,
+        allowDeviceSpeechService: Boolean,
+        autoSpeak: Boolean,
+        germanSpeakerName: String,
+        englishSpeakerName: String,
+    ) -> Unit,
     onDeleteLocalData: () -> Unit,
 ) {
     var apiKey by remember(settings.apiKey) { mutableStateOf(settings.apiKey) }
     var model by remember(settings.model) { mutableStateOf(settings.model) }
-    var speechRate by remember(settings.speechRate) { mutableStateOf(settings.speechRate) }
+    var speechRateText by remember(settings.speechRate) { mutableStateOf(settings.speechRate.toString()) }
     var allowDeviceSpeechService by remember(settings.allowDeviceSpeechService) {
         mutableStateOf(settings.allowDeviceSpeechService)
     }
+    var autoSpeak by remember(settings.autoSpeak) { mutableStateOf(settings.autoSpeak) }
+    var germanSpeakerName by remember(settings.germanSpeakerName) { mutableStateOf(settings.germanSpeakerName) }
+    var englishSpeakerName by remember(settings.englishSpeakerName) { mutableStateOf(settings.englishSpeakerName) }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Online translation") },
+        title = { Text("Conversation settings") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("The API key is encrypted with Android Keystore on this device. It is never packaged with the app.")
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    "Speaker labels",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "Names are assigned by the language side of each turn; the app does not biometrically identify voices.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedTextField(
+                    value = germanSpeakerName,
+                    onValueChange = { germanSpeakerName = it },
+                    label = { Text("German speaker name") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = englishSpeakerName,
+                    onValueChange = { englishSpeakerName = it },
+                    label = { Text("English speaker name") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                SettingCheckbox(
+                    checked = autoSpeak,
+                    onCheckedChange = { autoSpeak = it },
+                    title = "Speak translations automatically",
+                    description = "Live mode pauses listening until the phone finishes speaking.",
+                )
+                HorizontalDivider()
+                Text(
+                    "Online translation",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "The API key is encrypted with Android Keystore on this device and is never packaged with the app.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 OutlinedTextField(
                     value = apiKey,
                     onValueChange = { apiKey = it },
@@ -188,38 +414,73 @@ private fun OnlineSettingsDialog(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
-                Row {
-                    Checkbox(
-                        checked = allowDeviceSpeechService,
-                        onCheckedChange = { allowDeviceSpeechService = it },
-                    )
-                    Column {
-                        Text("Use phone speech service instead of on-device recognition")
-                        Text(
-                            "Use this if on-device recognition fails. It may send microphone audio to your phone's speech provider.",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                }
+                SettingCheckbox(
+                    checked = allowDeviceSpeechService,
+                    onCheckedChange = { allowDeviceSpeechService = it },
+                    title = "Use phone speech service",
+                    description = "Use this if on-device recognition fails. Audio may be sent to the phone's speech provider.",
+                )
                 OutlinedTextField(
-                    value = speechRate.toString(),
-                    onValueChange = { speechRate = it.toFloatOrNull()?.coerceIn(0.5f, 2.0f) ?: speechRate },
+                    value = speechRateText,
+                    onValueChange = { speechRateText = it },
                     label = { Text("Speech rate (0.5–2.0)") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
-                TextButton(onClick = onDeleteLocalData) {
-                    Text("Delete all local app data")
-                }
+                TextButton(onClick = onDeleteLocalData) { Text("Delete all local app data") }
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                onSave(apiKey, model, speechRate, allowDeviceSpeechService)
-            }) { Text("Save") }
+            TextButton(
+                onClick = {
+                    onSave(
+                        apiKey,
+                        model,
+                        speechRateText.toFloatOrNull()?.coerceIn(0.5f, 2.0f) ?: settings.speechRate,
+                        allowDeviceSpeechService,
+                        autoSpeak,
+                        germanSpeakerName,
+                        englishSpeakerName,
+                    )
+                },
+            ) { Text("Save") }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
+}
+
+@Composable
+private fun SettingCheckbox(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    title: String,
+    description: String,
+) {
+    Row(verticalAlignment = Alignment.Top) {
+        Checkbox(checked = checked, onCheckedChange = onCheckedChange)
+        Column(Modifier.padding(top = 10.dp)) {
+            Text(title)
+            Text(description, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+private fun TranslatorViewModel.currentSpeakerName(): String = when (direction.source) {
+    Language.GERMAN -> onlineSettings.germanSpeakerName
+    Language.ENGLISH -> onlineSettings.englishSpeakerName
+}
+
+private fun ConversationState.statusText(liveMode: Boolean): String = when (this) {
+    ConversationState.Ready -> if (liveMode) "Preparing to listen…" else ""
+    ConversationState.Listening -> if (liveMode) "Listening — pause when your turn is finished" else "Listening… release when finished"
+    ConversationState.Transcribing -> "Finishing transcription…"
+    ConversationState.Translating -> "Translating this turn…"
+    ConversationState.Speaking -> "Speaking translation…"
+    is ConversationState.Failure -> message
+}
+
+private fun TranslationOrigin.label(fallbackReason: String?): String = when (this) {
+    TranslationOrigin.ONLINE -> "Online translation"
+    TranslationOrigin.OFFLINE -> "Offline translation"
+    TranslationOrigin.OFFLINE_BACKUP -> "Offline backup · ${fallbackReason.orEmpty()}"
 }

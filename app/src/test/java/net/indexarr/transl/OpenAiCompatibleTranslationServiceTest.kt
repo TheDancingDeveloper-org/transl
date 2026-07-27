@@ -59,6 +59,9 @@ class OpenAiCompatibleTranslationServiceTest {
             model: String,
             speechRate: Float,
             allowDeviceSpeechService: Boolean,
+            autoSpeak: Boolean,
+            germanSpeakerName: String,
+            englishSpeakerName: String,
         ) = Unit
         override fun clear() = Unit
     }

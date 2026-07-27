@@ -27,33 +27,86 @@ class TranslatorViewModel(
         private set
     var history by mutableStateOf(emptyList<TranslationResult>())
         private set
+    var liveMode by mutableStateOf(false)
+        private set
+
     private var microphonePermissionGranted = false
+    private var onLiveTranscript: ((String) -> Unit)? = null
+    private var recognitionSessionId = 0L
+
+    init {
+        speechSynthesizer.setSpeechRate(onlineSettings.speechRate)
+    }
 
     fun updateDraft(value: String) { draft = value }
-    fun reverseDirection() { direction = direction.reversed() }
+
+    fun reverseDirection() {
+        if (state == ConversationState.Listening) {
+            recognitionSessionId += 1
+            speechRecognizer.cancel()
+            if (!liveMode) state = ConversationState.Ready
+        }
+        direction = direction.reversed()
+        if (liveMode) beginListeningInternal()
+    }
+
     fun openSettings() { showSettings = true }
     fun closeSettings() { showSettings = false }
+
     fun saveOnlineSettings(
         apiKey: String,
         model: String,
         speechRate: Float,
         allowDeviceSpeechService: Boolean,
+        autoSpeak: Boolean,
+        germanSpeakerName: String,
+        englishSpeakerName: String,
     ) {
-        onlineSettingsStore?.save(apiKey, model, speechRate, allowDeviceSpeechService)
-        onlineSettings = onlineSettingsStore?.load() ?: OnlineTranslationSettings("")
+        onlineSettingsStore?.save(
+            apiKey,
+            model,
+            speechRate,
+            allowDeviceSpeechService,
+            autoSpeak,
+            germanSpeakerName,
+            englishSpeakerName,
+        )
+        onlineSettings = onlineSettingsStore?.load() ?: onlineSettings.copy(
+            apiKey = apiKey,
+            model = model,
+            speechRate = speechRate,
+            allowDeviceSpeechService = allowDeviceSpeechService,
+            autoSpeak = autoSpeak,
+            germanSpeakerName = germanSpeakerName,
+            englishSpeakerName = englishSpeakerName,
+        )
         speechSynthesizer.setSpeechRate(onlineSettings.speechRate)
         showSettings = false
     }
+
+    fun toggleAutoSpeak() {
+        val updated = onlineSettings.copy(autoSpeak = !onlineSettings.autoSpeak)
+        persistSettings(updated)
+        if (!updated.autoSpeak) stopSpeaking()
+    }
+
     fun deleteLocalData() {
-        stopSpeaking()
-        cancelListening()
+        stopLiveMode()
         onlineSettingsStore?.clear()
         onlineSettings = onlineSettingsStore?.load() ?: OnlineTranslationSettings("")
+        speechSynthesizer.setSpeechRate(onlineSettings.speechRate)
         draft = ""
         result = null
         history = emptyList()
         showSettings = false
     }
+
+    fun clearConversation() {
+        draft = ""
+        result = null
+        history = emptyList()
+    }
+
     fun toggleMode() {
         mode = if (mode == ProcessingMode.CLOUD_PREFERRED) {
             ProcessingMode.OFFLINE_ONLY
@@ -61,9 +114,11 @@ class TranslatorViewModel(
             ProcessingMode.CLOUD_PREFERRED
         }
     }
+
     fun onMicrophonePermissionResult(granted: Boolean) {
         microphonePermissionGranted = granted
         if (!granted) {
+            liveMode = false
             state = ConversationState.Failure("Microphone permission is needed to speak a translation.")
         } else if (state is ConversationState.Failure) {
             state = ConversationState.Ready
@@ -71,81 +126,198 @@ class TranslatorViewModel(
     }
 
     fun beginListening() {
+        if (liveMode) return
+        beginListeningInternal()
+    }
+
+    fun startLiveMode(onTranscript: (String) -> Unit) {
         if (!microphonePermissionGranted) {
+            state = ConversationState.Failure("Microphone permission is needed to start live translation.")
+            return
+        }
+        stopSpeaking()
+        liveMode = true
+        onLiveTranscript = onTranscript
+        draft = ""
+        beginListeningInternal()
+    }
+
+    fun stopLiveMode() {
+        liveMode = false
+        onLiveTranscript = null
+        recognitionSessionId += 1
+        speechRecognizer.cancel()
+        speechSynthesizer.stop()
+        if (state != ConversationState.Translating) state = ConversationState.Ready
+    }
+
+    private fun beginListeningInternal() {
+        if (!microphonePermissionGranted) {
+            liveMode = false
             state = ConversationState.Failure("Microphone permission is needed to speak a translation.")
             return
         }
         result = null
         state = ConversationState.Listening
+        val sessionId = ++recognitionSessionId
         speechRecognizer.start(
             language = direction.source,
             allowDeviceSpeechService = onlineSettings.allowDeviceSpeechService,
-            onPartialTranscript = ::updateDraft,
-            onFinalTranscript = { transcript ->
-                updateDraft(transcript)
-                state = ConversationState.Ready
+            continuous = liveMode,
+            onPartialTranscript = { transcript ->
+                if (sessionId == recognitionSessionId) updateDraft(transcript)
             },
-            onError = { message -> state = ConversationState.Failure(message) },
+            onFinalTranscript = { transcript ->
+                if (sessionId != recognitionSessionId) return@start
+                updateDraft(transcript)
+                if (liveMode) {
+                    state = ConversationState.Translating
+                    onLiveTranscript?.invoke(transcript)
+                } else {
+                    state = ConversationState.Ready
+                }
+            },
+            onError = { message ->
+                if (sessionId != recognitionSessionId) return@start
+                liveMode = false
+                onLiveTranscript = null
+                state = ConversationState.Failure(message)
+            },
         )
     }
+
     fun stopListening() {
-        if (state == ConversationState.Listening) {
+        if (!liveMode && state == ConversationState.Listening) {
             state = ConversationState.Transcribing
             speechRecognizer.stop()
         }
     }
+
     fun cancelListening() {
+        liveMode = false
+        onLiveTranscript = null
+        recognitionSessionId += 1
         speechRecognizer.cancel()
         state = ConversationState.Ready
     }
+
     fun speakResult() {
         result?.let { speechSynthesizer.speak(it.translatedText, it.direction.target) }
     }
-    fun stopSpeaking() = speechSynthesizer.stop()
+
+    fun speakTranslation(translation: TranslationResult) {
+        speechSynthesizer.speak(translation.translatedText, translation.direction.target)
+    }
+
+    fun stopSpeaking() {
+        speechSynthesizer.stop()
+        if (state == ConversationState.Speaking) state = ConversationState.Ready
+    }
 
     suspend fun translateDraft() {
-        if (draft.isBlank()) return
-        state = ConversationState.Transcribing
+        translateCurrentDraft(resumeLiveConversation = false)
+    }
+
+    suspend fun translateLiveTranscript() {
+        translateCurrentDraft(resumeLiveConversation = true)
+    }
+
+    private suspend fun translateCurrentDraft(resumeLiveConversation: Boolean) {
+        val sourceText = draft.trim()
+        if (sourceText.isBlank()) {
+            if (resumeLiveConversation && liveMode) beginListeningInternal()
+            return
+        }
+        val turnDirection = direction
+        state = ConversationState.Translating
         runCatching {
             when (mode) {
-                ProcessingMode.OFFLINE_ONLY -> offlineResult()
-                ProcessingMode.CLOUD_PREFERRED -> cloudFirstResult()
+                ProcessingMode.OFFLINE_ONLY -> offlineResult(sourceText, turnDirection)
+                ProcessingMode.CLOUD_PREFERRED -> cloudFirstResult(sourceText, turnDirection)
             }
-        }.onSuccess {
-            result = it
-            history = (listOf(it) + history).take(MAX_HISTORY_ENTRIES)
-            state = ConversationState.Ready
+        }.onSuccess { translated ->
+            result = translated
+            history = (history + translated).takeLast(MAX_CONVERSATION_ENTRIES)
+            draft = ""
+
+            if (resumeLiveConversation && !liveMode) {
+                state = ConversationState.Ready
+                return@onSuccess
+            }
+
+            if (resumeLiveConversation && liveMode) direction = direction.reversed()
+
+            if (onlineSettings.autoSpeak) {
+                state = ConversationState.Speaking
+                speechSynthesizer.speak(translated.translatedText, translated.direction.target) {
+                    if (resumeLiveConversation && liveMode) beginListeningInternal()
+                    else if (state == ConversationState.Speaking) state = ConversationState.Ready
+                }
+            } else if (resumeLiveConversation && liveMode) {
+                beginListeningInternal()
+            } else {
+                state = ConversationState.Ready
+            }
         }.onFailure {
+            liveMode = false
+            onLiveTranscript = null
             state = ConversationState.Failure(it.message ?: "Translation failed")
         }
     }
 
-    private suspend fun cloudFirstResult(): TranslationResult {
-        return when (val cloudResult = cloudService.translate(draft, direction)) {
+    private suspend fun cloudFirstResult(
+        sourceText: String,
+        turnDirection: TranslationDirection,
+    ): TranslationResult {
+        return when (val cloudResult = cloudService.translate(sourceText, turnDirection)) {
             is CloudTranslationResult.Success -> TranslationResult(
-                sourceText = draft,
+                sourceText = sourceText,
                 translatedText = cloudResult.translatedText,
-                direction = direction,
+                direction = turnDirection,
                 origin = TranslationOrigin.ONLINE,
+                speakerName = speakerName(turnDirection.source),
             )
-            CloudTranslationResult.Timeout -> offlineResult("Online translation timed out")
-            is CloudTranslationResult.Failure -> offlineResult(cloudResult.message)
+            CloudTranslationResult.Timeout -> offlineResult(sourceText, turnDirection, "Online translation timed out")
+            is CloudTranslationResult.Failure -> offlineResult(sourceText, turnDirection, cloudResult.message)
         }
     }
 
-    private suspend fun offlineResult(fallbackReason: String? = null): TranslationResult = TranslationResult(
-        sourceText = draft,
-        translatedText = localEngine.translate(draft, direction),
-        direction = direction,
+    private suspend fun offlineResult(
+        sourceText: String,
+        turnDirection: TranslationDirection,
+        fallbackReason: String? = null,
+    ): TranslationResult = TranslationResult(
+        sourceText = sourceText,
+        translatedText = localEngine.translate(sourceText, turnDirection),
+        direction = turnDirection,
         origin = if (fallbackReason == null) TranslationOrigin.OFFLINE else TranslationOrigin.OFFLINE_BACKUP,
         offlineFallbackReason = fallbackReason,
+        speakerName = speakerName(turnDirection.source),
     )
+
+    private fun speakerName(language: Language): String = when (language) {
+        Language.GERMAN -> onlineSettings.germanSpeakerName
+        Language.ENGLISH -> onlineSettings.englishSpeakerName
+    }
+
+    private fun persistSettings(settings: OnlineTranslationSettings) {
+        onlineSettingsStore?.save(
+            settings.apiKey,
+            settings.model,
+            settings.speechRate,
+            settings.allowDeviceSpeechService,
+            settings.autoSpeak,
+            settings.germanSpeakerName,
+            settings.englishSpeakerName,
+        )
+        onlineSettings = onlineSettingsStore?.load() ?: settings
+    }
 }
 
-private const val MAX_HISTORY_ENTRIES = 10
+private const val MAX_CONVERSATION_ENTRIES = 100
 
 object NoOpSpeechSynthesizer : SpeechSynthesizer {
-    override fun speak(text: String, language: Language) = Unit
+    override fun speak(text: String, language: Language, onDone: () -> Unit) = onDone()
     override fun setSpeechRate(rate: Float) = Unit
     override fun stop() = Unit
 }
@@ -154,6 +326,7 @@ object NoOpSpeechRecognizer : SpeechRecognizerPort {
     override fun start(
         language: Language,
         allowDeviceSpeechService: Boolean,
+        continuous: Boolean,
         onPartialTranscript: (String) -> Unit,
         onFinalTranscript: (String) -> Unit,
         onError: (String) -> Unit,
