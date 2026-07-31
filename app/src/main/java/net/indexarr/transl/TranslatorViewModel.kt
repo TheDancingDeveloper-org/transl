@@ -33,6 +33,7 @@ class TranslatorViewModel(
     private var microphonePermissionGranted = false
     private var onLiveTranscript: ((String) -> Unit)? = null
     private var recognitionSessionId = 0L
+    private var consecutiveRecoveries = 0
 
     init {
         speechSynthesizer.setSpeechRate(onlineSettings.speechRate)
@@ -138,6 +139,7 @@ class TranslatorViewModel(
         stopSpeaking()
         liveMode = true
         onLiveTranscript = onTranscript
+        consecutiveRecoveries = 0
         draft = ""
         beginListeningInternal()
     }
@@ -169,6 +171,7 @@ class TranslatorViewModel(
             },
             onFinalTranscript = { transcript ->
                 if (sessionId != recognitionSessionId) return@start
+                consecutiveRecoveries = 0
                 updateDraft(transcript)
                 if (liveMode) {
                     state = ConversationState.Translating
@@ -177,11 +180,19 @@ class TranslatorViewModel(
                     state = ConversationState.Ready
                 }
             },
-            onError = { message ->
+            onError = { error ->
                 if (sessionId != recognitionSessionId) return@start
+                // A live conversation reopens the microphone between turns, and the recognition
+                // service can drop that first attempt. Retry rather than ending the conversation,
+                // but give up if nothing is getting through so a failing recognizer cannot spin.
+                if (liveMode && error.recoverable && consecutiveRecoveries < MAX_CONSECUTIVE_RECOVERIES) {
+                    consecutiveRecoveries += 1
+                    beginListeningInternal()
+                    return@start
+                }
                 liveMode = false
                 onLiveTranscript = null
-                state = ConversationState.Failure(message)
+                state = ConversationState.Failure(error.message)
             },
         )
     }
@@ -316,6 +327,9 @@ class TranslatorViewModel(
 
 private const val MAX_CONVERSATION_ENTRIES = 100
 
+/** How many times in a row live mode reopens the microphone after a recoverable failure. */
+private const val MAX_CONSECUTIVE_RECOVERIES = 3
+
 object NoOpSpeechSynthesizer : SpeechSynthesizer {
     override fun speak(text: String, language: Language, onDone: () -> Unit) = onDone()
     override fun setSpeechRate(rate: Float) = Unit
@@ -329,8 +343,8 @@ object NoOpSpeechRecognizer : SpeechRecognizerPort {
         continuous: Boolean,
         onPartialTranscript: (String) -> Unit,
         onFinalTranscript: (String) -> Unit,
-        onError: (String) -> Unit,
-    ) = onError("Speech recognition is not configured")
+        onError: (SpeechRecognitionError) -> Unit,
+    ) = onError(SpeechRecognitionError("Speech recognition is not configured", recoverable = false))
 
     override fun stop() = Unit
     override fun cancel() = Unit

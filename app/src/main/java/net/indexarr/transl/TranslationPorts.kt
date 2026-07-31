@@ -44,6 +44,13 @@ interface SpeechSynthesizer {
     fun shutdown() = Unit
 }
 
+/**
+ * A recognition failure. [recoverable] means the recognition service can plausibly serve another
+ * attempt straight away (a dropped service connection, a busy recognizer, an utterance with no
+ * speech in it), so a live conversation should listen again instead of ending.
+ */
+data class SpeechRecognitionError(val message: String, val recoverable: Boolean)
+
 interface SpeechRecognizerPort {
     fun start(
         language: Language,
@@ -51,7 +58,7 @@ interface SpeechRecognizerPort {
         continuous: Boolean,
         onPartialTranscript: (String) -> Unit,
         onFinalTranscript: (String) -> Unit,
-        onError: (String) -> Unit,
+        onError: (SpeechRecognitionError) -> Unit,
     )
     fun stop()
     fun cancel()
@@ -66,6 +73,7 @@ interface SpeechRecognizerPort {
 class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
     private val appContext = context.applicationContext
     private var recognizer: SpeechRecognizer? = null
+    private var recognizerKind: RecognizerKind? = null
 
     override fun start(
         language: Language,
@@ -73,10 +81,9 @@ class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
         continuous: Boolean,
         onPartialTranscript: (String) -> Unit,
         onFinalTranscript: (String) -> Unit,
-        onError: (String) -> Unit,
+        onError: (SpeechRecognitionError) -> Unit,
     ) {
-        recognizer?.destroy()
-        recognizer = createRecognizer(allowDeviceSpeechService, onError)?.apply {
+        obtainRecognizer(allowDeviceSpeechService, onError)?.apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: android.os.Bundle?) = Unit
                 override fun onBeginningOfSpeech() = Unit
@@ -86,7 +93,7 @@ class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
                 override fun onEvent(eventType: Int, params: android.os.Bundle?) = Unit
 
                 override fun onError(error: Int) {
-                    onError(error.message())
+                    onError(error.asRecognitionError())
                 }
 
                 override fun onPartialResults(partialResults: android.os.Bundle?) {
@@ -95,7 +102,7 @@ class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
 
                 override fun onResults(results: android.os.Bundle?) {
                     results?.bestTranscript()?.let(onFinalTranscript)
-                        ?: onError("No speech was recognised")
+                        ?: onError(SpeechRecognitionError("No speech was recognised", recoverable = true))
                 }
             })
             startListening(
@@ -115,28 +122,72 @@ class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
         }
     }
 
-    private fun createRecognizer(
+    /**
+     * Returns a recognizer ready to listen, reusing the existing instance whenever it is of the
+     * kind the caller asked for. Destroying a recognizer and immediately binding a replacement
+     * races the unbind of the outgoing one, and the recognition service answers the new binding
+     * with ERROR_SERVER_DISCONNECTED — which is what a live conversation used to hit on its second
+     * turn, because every turn tore the recognizer down and built a fresh one.
+     */
+    private fun obtainRecognizer(
         allowDeviceSpeechService: Boolean,
-        onError: (String) -> Unit,
+        onError: (SpeechRecognitionError) -> Unit,
     ): SpeechRecognizer? {
+        val kind = resolveKind(allowDeviceSpeechService)
+        if (kind == null) {
+            onError(
+                SpeechRecognitionError(
+                    "On-device speech recognition is unavailable. Enable “Use phone speech " +
+                        "service” in Settings to use the device service, which may send " +
+                        "microphone audio to its provider.",
+                    recoverable = false,
+                ),
+            )
+            return null
+        }
+
+        recognizer?.let { existing ->
+            if (recognizerKind == kind) {
+                // Leave any previous session's listener installed while cancelling, so a trailing
+                // ERROR_CLIENT lands on the listener that started it rather than the next turn's.
+                existing.cancel()
+                return existing
+            }
+            existing.destroy()
+            recognizer = null
+            recognizerKind = null
+        }
+
+        val created = when (kind) {
+            RecognizerKind.DEVICE_SERVICE -> SpeechRecognizer.createSpeechRecognizer(appContext)
+            RecognizerKind.ON_DEVICE ->
+                runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext) }
+                    .getOrElse {
+                        onError(
+                            SpeechRecognitionError(
+                                "The installed on-device speech recognizer could not start",
+                                recoverable = false,
+                            ),
+                        )
+                        return null
+                    }
+        }
+        recognizer = created
+        recognizerKind = kind
+        return created
+    }
+
+    private fun resolveKind(allowDeviceSpeechService: Boolean): RecognizerKind? {
         // This is an explicit user choice, not just a last-resort branch. Some devices claim an
         // on-device recognizer is available but reject a language as soon as listening starts.
         if (allowDeviceSpeechService && SpeechRecognizer.isRecognitionAvailable(appContext)) {
-            return SpeechRecognizer.createSpeechRecognizer(appContext)
+            return RecognizerKind.DEVICE_SERVICE
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext)
         ) {
-            return runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext) }
-                .getOrElse {
-                    onError("The installed on-device speech recognizer could not start")
-                    null
-                }
+            return RecognizerKind.ON_DEVICE
         }
-        onError(
-            "On-device speech recognition is unavailable. Enable “Use phone speech service” in " +
-                "Settings to use the device service, which may send microphone audio to its provider.",
-        )
         return null
     }
 
@@ -151,23 +202,43 @@ class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
     override fun destroy() {
         recognizer?.destroy()
         recognizer = null
+        recognizerKind = null
     }
+
+    private enum class RecognizerKind { DEVICE_SERVICE, ON_DEVICE }
 
     private fun android.os.Bundle.bestTranscript(): String? =
         getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()?.takeIf(String::isNotEmpty)
 
-    private fun Int.message(): String = when (this) {
-        SpeechRecognizer.ERROR_AUDIO -> "Microphone audio could not be read"
-        SpeechRecognizer.ERROR_CLIENT -> "Speech recognition was cancelled"
-        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is needed for speech recognition"
+    private fun Int.asRecognitionError(): SpeechRecognitionError = when (this) {
+        SpeechRecognizer.ERROR_AUDIO ->
+            SpeechRecognitionError("Microphone audio could not be read", recoverable = false)
+        SpeechRecognizer.ERROR_CLIENT ->
+            SpeechRecognitionError("Speech recognition was cancelled", recoverable = false)
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+            SpeechRecognitionError("Microphone permission is needed for speech recognition", recoverable = false)
         SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-            "Offline speech recognition is unavailable on this device"
-        SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech was recognised"
-        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy; please try again"
-        SpeechRecognizer.ERROR_SERVER -> "Speech recognition service failed"
-        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "The selected speech language is not supported on this phone"
-        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Download the selected speech language in the phone's speech settings"
-        else -> "Speech recognition failed (Android error code $this)"
+            SpeechRecognitionError("Offline speech recognition is unavailable on this device", recoverable = false)
+        SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+            SpeechRecognitionError("No speech was recognised", recoverable = true)
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
+            SpeechRecognitionError("Speech recognizer is busy; please try again", recoverable = true)
+        SpeechRecognizer.ERROR_SERVER ->
+            SpeechRecognitionError("Speech recognition service failed", recoverable = true)
+        SpeechRecognizer.ERROR_SERVER_DISCONNECTED ->
+            SpeechRecognitionError("The speech recognition service disconnected", recoverable = true)
+        SpeechRecognizer.ERROR_TOO_MANY_REQUESTS ->
+            SpeechRecognitionError("The speech recognition service is rate limiting this app", recoverable = true)
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ->
+            SpeechRecognitionError("The selected speech language is not supported on this phone", recoverable = false)
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+            SpeechRecognitionError(
+                "Download the selected speech language in the phone's speech settings",
+                recoverable = false,
+            )
+        SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT ->
+            SpeechRecognitionError("The speech recognizer could not check language support", recoverable = false)
+        else -> SpeechRecognitionError("Speech recognition failed (Android error code $this)", recoverable = false)
     }
 }
 

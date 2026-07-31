@@ -205,6 +205,94 @@ class TranslatorViewModelTest {
         assertEquals(listOf(Language.GERMAN, Language.ENGLISH), recognizer.startedLanguages)
     }
 
+    @Test
+    fun liveModeListensAgainAfterARecoverableRecognitionFailure() = runTest {
+        val recognizer = FakeSpeechRecognizer()
+        val viewModel = TranslatorViewModel(
+            localEngine = FixedLocalEngine,
+            cloudService = SuccessfulCloudService,
+            speechRecognizer = recognizer,
+            onlineSettingsStore = InMemorySettingsStore(OnlineTranslationSettings(apiKey = "key")),
+        )
+        viewModel.onMicrophonePermissionResult(true)
+
+        viewModel.startLiveMode {}
+        recognizer.fail("The speech recognition service disconnected", recoverable = true)
+
+        assertTrue(viewModel.liveMode)
+        assertEquals(ConversationState.Listening, viewModel.state)
+        assertEquals(listOf(Language.GERMAN, Language.GERMAN), recognizer.startedLanguages)
+
+        recognizer.finish("Guten Morgen")
+        viewModel.translateLiveTranscript()
+
+        assertEquals("Good morning", viewModel.history.single().translatedText)
+    }
+
+    @Test
+    fun liveModeStopsAfterRepeatedRecoverableFailures() = runTest {
+        val recognizer = FakeSpeechRecognizer()
+        val viewModel = TranslatorViewModel(
+            localEngine = FixedLocalEngine,
+            cloudService = SuccessfulCloudService,
+            speechRecognizer = recognizer,
+            onlineSettingsStore = InMemorySettingsStore(OnlineTranslationSettings(apiKey = "key")),
+        )
+        viewModel.onMicrophonePermissionResult(true)
+
+        viewModel.startLiveMode {}
+        repeat(4) { recognizer.fail("The speech recognition service disconnected", recoverable = true) }
+
+        assertFalse(viewModel.liveMode)
+        assertEquals(
+            ConversationState.Failure("The speech recognition service disconnected"),
+            viewModel.state,
+        )
+        // Three retries on top of the initial start; the fourth failure ends the conversation.
+        assertEquals(4, recognizer.startedLanguages.size)
+    }
+
+    @Test
+    fun aSuccessfulTurnResetsTheRecoverableFailureBudget() = runTest {
+        val recognizer = FakeSpeechRecognizer()
+        val viewModel = TranslatorViewModel(
+            localEngine = FixedLocalEngine,
+            cloudService = SuccessfulCloudService,
+            speechRecognizer = recognizer,
+            onlineSettingsStore = InMemorySettingsStore(OnlineTranslationSettings(apiKey = "key")),
+        )
+        viewModel.onMicrophonePermissionResult(true)
+
+        viewModel.startLiveMode {}
+        repeat(3) { recognizer.fail("No speech was recognised", recoverable = true) }
+        recognizer.finish("Guten Morgen")
+        viewModel.translateLiveTranscript()
+
+        repeat(3) { recognizer.fail("No speech was recognised", recoverable = true) }
+
+        assertTrue(viewModel.liveMode)
+        assertEquals(ConversationState.Listening, viewModel.state)
+    }
+
+    @Test
+    fun liveModeEndsOnAFatalRecognitionFailure() = runTest {
+        val recognizer = FakeSpeechRecognizer()
+        val viewModel = TranslatorViewModel(
+            localEngine = FixedLocalEngine,
+            cloudService = SuccessfulCloudService,
+            speechRecognizer = recognizer,
+            onlineSettingsStore = InMemorySettingsStore(OnlineTranslationSettings(apiKey = "key")),
+        )
+        viewModel.onMicrophonePermissionResult(true)
+
+        viewModel.startLiveMode {}
+        recognizer.fail("Microphone audio could not be read")
+
+        assertFalse(viewModel.liveMode)
+        assertEquals(ConversationState.Failure("Microphone audio could not be read"), viewModel.state)
+        assertEquals(1, recognizer.startedLanguages.size)
+    }
+
     private object FixedLocalEngine : LocalTranslationEngine {
         override suspend fun translate(text: String, direction: TranslationDirection) = "local: $text"
     }
@@ -253,7 +341,7 @@ class TranslatorViewModelTest {
 
     private class FakeSpeechRecognizer : SpeechRecognizerPort {
         private var onFinalTranscript: ((String) -> Unit)? = null
-        private var onError: ((String) -> Unit)? = null
+        private var onError: ((SpeechRecognitionError) -> Unit)? = null
         val startedLanguages = mutableListOf<Language>()
 
         override fun start(
@@ -262,7 +350,7 @@ class TranslatorViewModelTest {
             continuous: Boolean,
             onPartialTranscript: (String) -> Unit,
             onFinalTranscript: (String) -> Unit,
-            onError: (String) -> Unit,
+            onError: (SpeechRecognitionError) -> Unit,
         ) {
             startedLanguages += language
             this.onFinalTranscript = onFinalTranscript
@@ -272,7 +360,9 @@ class TranslatorViewModelTest {
         override fun stop() = Unit
         override fun cancel() = Unit
         fun finish(transcript: String) = requireNotNull(onFinalTranscript).invoke(transcript)
-        fun fail(message: String) = requireNotNull(onError).invoke(message)
+
+        fun fail(message: String, recoverable: Boolean = false) =
+            requireNotNull(onError).invoke(SpeechRecognitionError(message, recoverable))
     }
 
     private class CompletingSpeechSynthesizer : SpeechSynthesizer {

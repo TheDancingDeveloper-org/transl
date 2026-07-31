@@ -1,0 +1,65 @@
+when:
+  - event: push
+    branch: main
+  - event: [manual, pull_request]
+
+variables:
+  # cimg/android 2025.04.1 carries JDK 17 and Android SDK 35, which is what
+  # app/build.gradle.kts targets (compileSdk/targetSdk 35, jvmTarget 17).
+  - &android_image cimg/android:2025.04.1-node
+
+steps:
+  - name: unit-tests
+    image: *android_image
+    environment:
+      GRADLE_USER_HOME: .gradle-cache
+    commands:
+      - ./gradlew test --no-daemon --stacktrace
+
+  - name: build-apk
+    image: *android_image
+    environment:
+      GRADLE_USER_HOME: .gradle-cache
+    commands:
+      - ./gradlew assembleDebug --no-daemon --stacktrace
+      - ls -lh app/build/outputs/apk/debug/
+
+  - name: discord-success
+    image: alpine/curl
+    environment:
+      DISCORD_WEBHOOK_URL:
+        from_secret: discord_webhook_url
+    commands:
+      - |
+        HASH=$(echo $CI_COMMIT_SHA | head -c 7)
+        curl -sf -H "Content-Type: application/json" -d "{
+          \"embeds\": [{
+            \"title\": \"Build Successful\",
+            \"description\": \"**$CI_REPO** — [$HASH]($CI_REPO_URL/commit/$CI_COMMIT_SHA)\",
+            \"color\": 5025616,
+            \"footer\": {\"text\": \"$CI_REPO • $CI_COMMIT_AUTHOR\"},
+            \"timestamp\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"
+          }]
+        }" "$DISCORD_WEBHOOK_URL" || true
+    when:
+      - status: [success]
+
+  - name: discord-failure
+    image: alpine/curl
+    environment:
+      DISCORD_WEBHOOK_URL:
+        from_secret: discord_webhook_url
+    commands:
+      - |
+        HASH=$(echo $CI_COMMIT_SHA | head -c 7)
+        curl -sf -H "Content-Type: application/json" -d "{
+          \"embeds\": [{
+            \"title\": \"Build Failed\",
+            \"description\": \"**$CI_REPO** — [$HASH]($CI_REPO_URL/commit/$CI_COMMIT_SHA)\",
+            \"color\": 15548997,
+            \"footer\": {\"text\": \"$CI_REPO • $CI_COMMIT_AUTHOR\"},
+            \"timestamp\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"
+          }]
+        }" "$DISCORD_WEBHOOK_URL" || true
+    when:
+      - status: [failure]
