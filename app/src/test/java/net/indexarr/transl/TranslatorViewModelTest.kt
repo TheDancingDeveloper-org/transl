@@ -57,19 +57,50 @@ class TranslatorViewModelTest {
 
         viewModel.saveOnlineSettings(
             "key",
-            "model-id",
+            "google/gemini-3.1-flash-lite",
             1.25f,
             allowDeviceSpeechService = true,
             autoSpeak = true,
             germanSpeakerName = "Anna",
             englishSpeakerName = "Ben",
+            baseUrl = "https://openrouter.ai/api/v1/",
         )
 
         assertEquals(
-            OnlineTranslationSettings("key", "model-id", 1.25f, true, true, "Anna", "Ben"),
+            OnlineTranslationSettings(
+                apiKey = "key",
+                model = "google/gemini-3.1-flash-lite",
+                speechRate = 1.25f,
+                allowDeviceSpeechService = true,
+                autoSpeak = true,
+                germanSpeakerName = "Anna",
+                englishSpeakerName = "Ben",
+                baseUrl = "https://openrouter.ai/api/v1",
+            ),
             viewModel.onlineSettings,
         )
         assertFalse(viewModel.showSettings)
+    }
+
+    @Test
+    fun backgroundingStopsLiveConversationAndReleasesMicrophone() {
+        val recognizer = FakeSpeechRecognizer()
+        val viewModel = TranslatorViewModel(
+            localEngine = FixedLocalEngine,
+            cloudService = SuccessfulCloudService,
+            speechRecognizer = recognizer,
+            onlineSettingsStore = InMemorySettingsStore(OnlineTranslationSettings(apiKey = "key")),
+        )
+        viewModel.onMicrophonePermissionResult(true)
+
+        viewModel.startLiveMode {}
+        assertTrue(viewModel.liveMode)
+
+        viewModel.onBackground()
+
+        assertFalse(viewModel.liveMode)
+        assertEquals(ConversationState.Ready, viewModel.state)
+        assertTrue(recognizer.cancelled)
     }
 
     @Test
@@ -325,15 +356,17 @@ class TranslatorViewModelTest {
             autoSpeak: Boolean,
             germanSpeakerName: String,
             englishSpeakerName: String,
+            baseUrl: String,
         ) {
             settings = OnlineTranslationSettings(
-                apiKey,
-                model,
-                speechRate,
-                allowDeviceSpeechService,
-                autoSpeak,
-                germanSpeakerName,
-                englishSpeakerName,
+                apiKey = apiKey,
+                model = model,
+                speechRate = speechRate,
+                allowDeviceSpeechService = allowDeviceSpeechService,
+                autoSpeak = autoSpeak,
+                germanSpeakerName = germanSpeakerName,
+                englishSpeakerName = englishSpeakerName,
+                baseUrl = normalizeBaseUrl(baseUrl).ifBlank { OnlineTranslationSettings.DEFAULT_BASE_URL },
             )
         }
         override fun clear() { settings = OnlineTranslationSettings("") }
@@ -343,6 +376,7 @@ class TranslatorViewModelTest {
         private var onFinalTranscript: ((String) -> Unit)? = null
         private var onError: ((SpeechRecognitionError) -> Unit)? = null
         val startedLanguages = mutableListOf<Language>()
+        var cancelled = false
 
         override fun start(
             language: Language,
@@ -358,7 +392,7 @@ class TranslatorViewModelTest {
         }
 
         override fun stop() = Unit
-        override fun cancel() = Unit
+        override fun cancel() { cancelled = true }
         fun finish(transcript: String) = requireNotNull(onFinalTranscript).invoke(transcript)
 
         fun fail(message: String, recoverable: Boolean = false) =

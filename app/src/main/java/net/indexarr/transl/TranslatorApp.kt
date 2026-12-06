@@ -5,11 +5,15 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -32,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -52,10 +58,16 @@ import kotlinx.coroutines.launch
 fun TranslatorApp(viewModel: TranslatorViewModel) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
+    val view = LocalView.current
     val listState = rememberLazyListState()
     val microphoneInteraction = remember { MutableInteractionSource() }
     val microphonePressed by microphoneInteraction.collectIsPressedAsState()
     var wasMicrophonePressed by remember { mutableStateOf(false) }
+
+    DisposableEffect(view, viewModel.liveMode) {
+        view.keepScreenOn = viewModel.liveMode
+        onDispose { view.keepScreenOn = false }
+    }
 
     LaunchedEffect(microphonePressed, viewModel.liveMode) {
         if (!viewModel.liveMode) {
@@ -122,6 +134,9 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
             settings = viewModel.onlineSettings,
             onDismiss = viewModel::closeSettings,
             onSave = viewModel::saveOnlineSettings,
+            onTestConnection = { baseUrl, apiKey, model ->
+                viewModel.testOnlineConnection(baseUrl, apiKey, model)
+            },
             onDeleteLocalData = viewModel::deleteLocalData,
         )
     }
@@ -132,6 +147,7 @@ private fun ConversationControls(
     viewModel: TranslatorViewModel,
     onStartLive: () -> Unit,
 ) {
+    val activeProvider = TranslationProviderPreset.matching(viewModel.onlineSettings.baseUrl)
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -168,7 +184,13 @@ private fun ConversationControls(
                     selected = viewModel.mode == ProcessingMode.CLOUD_PREFERRED,
                     onClick = viewModel::toggleMode,
                     label = {
-                        Text(if (viewModel.mode == ProcessingMode.CLOUD_PREFERRED) "Online first" else "Offline only")
+                        Text(
+                            if (viewModel.mode == ProcessingMode.CLOUD_PREFERRED) {
+                                "Online · ${activeProvider.label}"
+                            } else {
+                                "Offline only"
+                            },
+                        )
                     },
                 )
                 FilterChip(
@@ -185,7 +207,7 @@ private fun ConversationControls(
             }
             if (viewModel.mode == ProcessingMode.CLOUD_PREFERRED && !viewModel.onlineSettings.isComplete) {
                 Text(
-                    "Add an API key in Settings. Until then, translations use the offline backup.",
+                    "Add a ${activeProvider.label} API key in Settings. Until then, translations use the offline backup.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -267,6 +289,8 @@ private fun Composer(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .navigationBarsPadding()
+            .imePadding()
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -326,6 +350,7 @@ private fun Composer(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun OnlineSettingsDialog(
     settings: OnlineTranslationSettings,
@@ -338,9 +363,13 @@ private fun OnlineSettingsDialog(
         autoSpeak: Boolean,
         germanSpeakerName: String,
         englishSpeakerName: String,
+        baseUrl: String,
     ) -> Unit,
+    onTestConnection: suspend (baseUrl: String, apiKey: String, model: String) -> CloudTranslationResult,
     onDeleteLocalData: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
+    var baseUrl by remember(settings.baseUrl) { mutableStateOf(settings.baseUrl) }
     var apiKey by remember(settings.apiKey) { mutableStateOf(settings.apiKey) }
     var model by remember(settings.model) { mutableStateOf(settings.model) }
     var speechRateText by remember(settings.speechRate) { mutableStateOf(settings.speechRate.toString()) }
@@ -350,6 +379,11 @@ private fun OnlineSettingsDialog(
     var autoSpeak by remember(settings.autoSpeak) { mutableStateOf(settings.autoSpeak) }
     var germanSpeakerName by remember(settings.germanSpeakerName) { mutableStateOf(settings.germanSpeakerName) }
     var englishSpeakerName by remember(settings.englishSpeakerName) { mutableStateOf(settings.englishSpeakerName) }
+    var testingConnection by remember { mutableStateOf(false) }
+    var testStatus by remember { mutableStateOf<String?>(null) }
+    var testFailed by remember { mutableStateOf(false) }
+
+    val selectedPreset = TranslationProviderPreset.matching(baseUrl)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -394,26 +428,110 @@ private fun OnlineSettingsDialog(
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    TranslationProviderPreset.entries.forEach { preset ->
+                        FilterChip(
+                            selected = selectedPreset == preset,
+                            onClick = {
+                                testStatus = null
+                                if (preset != TranslationProviderPreset.CUSTOM) {
+                                    val previousPreset = TranslationProviderPreset.matching(baseUrl)
+                                    baseUrl = preset.baseUrl
+                                    if (model.isBlank() || model.trim() == previousPreset.defaultModel) {
+                                        model = preset.defaultModel
+                                    }
+                                }
+                            },
+                            label = { Text(preset.label) },
+                        )
+                    }
+                }
                 Text(
-                    "The API key is encrypted with Android Keystore on this device and is never packaged with the app.",
+                    selectedPreset.helperText,
                     style = MaterialTheme.typography.bodySmall,
                 )
                 OutlinedTextField(
+                    value = baseUrl,
+                    onValueChange = {
+                        baseUrl = it
+                        testStatus = null
+                    },
+                    label = { Text("API base URL") },
+                    placeholder = { Text("https://api.deepseek.com/v1") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                OutlinedTextField(
                     value = apiKey,
-                    onValueChange = { apiKey = it },
+                    onValueChange = {
+                        apiKey = it
+                        testStatus = null
+                    },
                     label = { Text("API key") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                 )
+                Text(
+                    "Encrypted with Android Keystore on this device and never packaged with the app.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 OutlinedTextField(
                     value = model,
-                    onValueChange = { model = it },
+                    onValueChange = {
+                        model = it
+                        testStatus = null
+                    },
                     label = { Text("Model") },
-                    placeholder = { Text("Your gateway model ID") },
+                    placeholder = { Text(selectedPreset.defaultModel.ifBlank { "Model ID" }) },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
+                OutlinedButton(
+                    onClick = {
+                        testingConnection = true
+                        testStatus = "Testing connection…"
+                        testFailed = false
+                        scope.launch {
+                            val startedAt = System.currentTimeMillis()
+                            when (val outcome = onTestConnection(baseUrl, apiKey, model)) {
+                                is CloudTranslationResult.Success -> {
+                                    val elapsedMs = System.currentTimeMillis() - startedAt
+                                    testFailed = false
+                                    testStatus = "OK (${elapsedMs}ms): \"Hallo\" → \"${outcome.translatedText}\""
+                                }
+                                CloudTranslationResult.Timeout -> {
+                                    testFailed = true
+                                    testStatus = "Timed out waiting for the API"
+                                }
+                                is CloudTranslationResult.Failure -> {
+                                    testFailed = true
+                                    testStatus = outcome.message
+                                }
+                            }
+                            testingConnection = false
+                        }
+                    },
+                    enabled = !testingConnection,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (testingConnection) "Testing…" else "Test connection")
+                }
+                testStatus?.let { status ->
+                    Text(
+                        status,
+                        color = if (testFailed) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                HorizontalDivider()
                 SettingCheckbox(
                     checked = allowDeviceSpeechService,
                     onCheckedChange = { allowDeviceSpeechService = it },
@@ -441,6 +559,7 @@ private fun OnlineSettingsDialog(
                         autoSpeak,
                         germanSpeakerName,
                         englishSpeakerName,
+                        baseUrl,
                     )
                 },
             ) { Text("Save") }

@@ -3,6 +3,7 @@ package net.indexarr.transl
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.ViewModel
 
 class TranslatorViewModel(
     private val localEngine: LocalTranslationEngine = PlaceholderLocalTranslationEngine,
@@ -10,7 +11,7 @@ class TranslatorViewModel(
     private val speechSynthesizer: SpeechSynthesizer = NoOpSpeechSynthesizer,
     private val speechRecognizer: SpeechRecognizerPort = NoOpSpeechRecognizer,
     private val onlineSettingsStore: OnlineTranslationSettingsStore? = null,
-) {
+) : ViewModel() {
     var direction by mutableStateOf(TranslationDirection())
         private set
     var mode by mutableStateOf(ProcessingMode.CLOUD_PREFERRED)
@@ -62,17 +63,10 @@ class TranslatorViewModel(
         autoSpeak: Boolean,
         germanSpeakerName: String,
         englishSpeakerName: String,
+        baseUrl: String = onlineSettings.baseUrl,
     ) {
+        val normalizedBase = normalizeBaseUrl(baseUrl).ifBlank { OnlineTranslationSettings.DEFAULT_BASE_URL }
         onlineSettingsStore?.save(
-            apiKey,
-            model,
-            speechRate,
-            allowDeviceSpeechService,
-            autoSpeak,
-            germanSpeakerName,
-            englishSpeakerName,
-        )
-        onlineSettings = onlineSettingsStore?.load() ?: onlineSettings.copy(
             apiKey = apiKey,
             model = model,
             speechRate = speechRate,
@@ -80,10 +74,33 @@ class TranslatorViewModel(
             autoSpeak = autoSpeak,
             germanSpeakerName = germanSpeakerName,
             englishSpeakerName = englishSpeakerName,
+            baseUrl = normalizedBase,
+        )
+        onlineSettings = onlineSettingsStore?.load() ?: onlineSettings.copy(
+            apiKey = apiKey.trim(),
+            model = model.trim(),
+            speechRate = speechRate,
+            allowDeviceSpeechService = allowDeviceSpeechService,
+            autoSpeak = autoSpeak,
+            germanSpeakerName = germanSpeakerName,
+            englishSpeakerName = englishSpeakerName,
+            baseUrl = normalizedBase,
         )
         speechSynthesizer.setSpeechRate(onlineSettings.speechRate)
         showSettings = false
     }
+
+    suspend fun testOnlineConnection(
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+    ): CloudTranslationResult = cloudService.testConnection(
+        onlineSettings.copy(
+            baseUrl = baseUrl,
+            apiKey = apiKey,
+            model = model,
+        ),
+    )
 
     fun toggleAutoSpeak() {
         val updated = onlineSettings.copy(autoSpeak = !onlineSettings.autoSpeak)
@@ -151,6 +168,16 @@ class TranslatorViewModel(
         speechRecognizer.cancel()
         speechSynthesizer.stop()
         if (state != ConversationState.Translating) state = ConversationState.Ready
+    }
+
+    fun onBackground() {
+        if (liveMode) {
+            stopLiveMode()
+        } else if (state == ConversationState.Listening || state == ConversationState.Transcribing) {
+            cancelListening()
+        } else if (state == ConversationState.Speaking) {
+            stopSpeaking()
+        }
     }
 
     private fun beginListeningInternal() {
@@ -313,15 +340,23 @@ class TranslatorViewModel(
 
     private fun persistSettings(settings: OnlineTranslationSettings) {
         onlineSettingsStore?.save(
-            settings.apiKey,
-            settings.model,
-            settings.speechRate,
-            settings.allowDeviceSpeechService,
-            settings.autoSpeak,
-            settings.germanSpeakerName,
-            settings.englishSpeakerName,
+            apiKey = settings.apiKey,
+            model = settings.model,
+            speechRate = settings.speechRate,
+            allowDeviceSpeechService = settings.allowDeviceSpeechService,
+            autoSpeak = settings.autoSpeak,
+            germanSpeakerName = settings.germanSpeakerName,
+            englishSpeakerName = settings.englishSpeakerName,
+            baseUrl = settings.baseUrl,
         )
         onlineSettings = onlineSettingsStore?.load() ?: settings
+    }
+
+    override fun onCleared() {
+        speechSynthesizer.shutdown()
+        speechRecognizer.destroy()
+        localEngine.close()
+        super.onCleared()
     }
 }
 

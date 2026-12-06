@@ -18,6 +18,51 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+enum class TranslationProviderPreset(
+    val label: String,
+    val baseUrl: String,
+    val defaultModel: String,
+    val helperText: String,
+) {
+    DEEPSEEK(
+        label = "DeepSeek",
+        baseUrl = "https://api.deepseek.com/v1",
+        defaultModel = "deepseek-chat",
+        helperText = "Direct DeepSeek API subscription (deepseek-chat).",
+    ),
+    OPENROUTER(
+        label = "OpenRouter",
+        baseUrl = "https://openrouter.ai/api/v1",
+        defaultModel = "google/gemini-3.1-flash-lite",
+        helperText = "OpenRouter gateway. Fast choices: google/gemini-3.1-flash-lite, deepseek/deepseek-v4-flash, or tencent/hy-mt2-30b-a3b.",
+    ),
+    CUSTOM(
+        label = "Custom",
+        baseUrl = "",
+        defaultModel = "",
+        helperText = "Any OpenAI-compatible /v1 endpoint and model ID.",
+    );
+
+    companion object {
+        fun matching(baseUrl: String): TranslationProviderPreset {
+            val normalized = normalizeBaseUrl(baseUrl)
+            return when {
+                normalized.equals(DEEPSEEK.baseUrl, ignoreCase = true) -> DEEPSEEK
+                normalized.equals(OPENROUTER.baseUrl, ignoreCase = true) -> OPENROUTER
+                else -> CUSTOM
+            }
+        }
+    }
+}
+
+fun normalizeBaseUrl(raw: String): String {
+    var trimmed = raw.trim().trimEnd('/')
+    if (trimmed.endsWith("/chat/completions", ignoreCase = true)) {
+        trimmed = trimmed.dropLast("/chat/completions".length).trimEnd('/')
+    }
+    return trimmed
+}
+
 data class OnlineTranslationSettings(
     val apiKey: String,
     val model: String = DEFAULT_MODEL,
@@ -26,11 +71,20 @@ data class OnlineTranslationSettings(
     val autoSpeak: Boolean = false,
     val germanSpeakerName: String = "German speaker",
     val englishSpeakerName: String = "English speaker",
+    val baseUrl: String = DEFAULT_BASE_URL,
 ) {
-    val isComplete: Boolean get() = apiKey.isNotBlank() && model.isNotBlank()
+    val normalizedBaseUrl: String get() = normalizeBaseUrl(baseUrl)
+
+    val hasValidBaseUrl: Boolean
+        get() = normalizedBaseUrl.startsWith("https://", ignoreCase = true) ||
+            normalizedBaseUrl.startsWith("http://", ignoreCase = true)
+
+    val isComplete: Boolean
+        get() = hasValidBaseUrl && apiKey.isNotBlank() && model.isNotBlank()
 
     companion object {
-        const val DEFAULT_MODEL = "gpt-5.4-mini"
+        val DEFAULT_BASE_URL: String = TranslationProviderPreset.DEEPSEEK.baseUrl
+        val DEFAULT_MODEL: String = TranslationProviderPreset.DEEPSEEK.defaultModel
         const val DEFAULT_SPEECH_RATE = 1.0f
     }
 }
@@ -45,6 +99,7 @@ interface OnlineTranslationSettingsStore {
         autoSpeak: Boolean,
         germanSpeakerName: String,
         englishSpeakerName: String,
+        baseUrl: String = OnlineTranslationSettings.DEFAULT_BASE_URL,
     )
     fun clear()
 }
@@ -58,7 +113,8 @@ class EncryptedOnlineTranslationSettingsStore(context: Context) : OnlineTranslat
 
     override fun load() = OnlineTranslationSettings(
         apiKey = preferences.getString(ENCRYPTED_API_KEY, null)?.let(::decrypt).orEmpty(),
-        model = preferences.getString(MODEL, OnlineTranslationSettings.DEFAULT_MODEL).orEmpty(),
+        model = preferences.getString(MODEL, OnlineTranslationSettings.DEFAULT_MODEL)
+            ?.takeIf(String::isNotBlank) ?: OnlineTranslationSettings.DEFAULT_MODEL,
         speechRate = preferences.getFloat(SPEECH_RATE, OnlineTranslationSettings.DEFAULT_SPEECH_RATE),
         allowDeviceSpeechService = preferences.getBoolean(ALLOW_DEVICE_SPEECH_SERVICE, false),
         autoSpeak = preferences.getBoolean(AUTO_SPEAK, false),
@@ -66,6 +122,8 @@ class EncryptedOnlineTranslationSettingsStore(context: Context) : OnlineTranslat
             ?.takeIf(String::isNotBlank) ?: "German speaker",
         englishSpeakerName = preferences.getString(ENGLISH_SPEAKER_NAME, null)
             ?.takeIf(String::isNotBlank) ?: "English speaker",
+        baseUrl = preferences.getString(BASE_URL, OnlineTranslationSettings.DEFAULT_BASE_URL)
+            ?.takeIf(String::isNotBlank) ?: OnlineTranslationSettings.DEFAULT_BASE_URL,
     )
 
     override fun save(
@@ -76,15 +134,17 @@ class EncryptedOnlineTranslationSettingsStore(context: Context) : OnlineTranslat
         autoSpeak: Boolean,
         germanSpeakerName: String,
         englishSpeakerName: String,
+        baseUrl: String,
     ) {
         preferences.edit()
-            .putString(ENCRYPTED_API_KEY, apiKey.takeIf(String::isNotBlank)?.let(::encrypt))
+            .putString(ENCRYPTED_API_KEY, apiKey.trim().takeIf(String::isNotBlank)?.let(::encrypt))
             .putString(MODEL, model.trim())
             .putFloat(SPEECH_RATE, speechRate.coerceIn(MIN_SPEECH_RATE, MAX_SPEECH_RATE))
             .putBoolean(ALLOW_DEVICE_SPEECH_SERVICE, allowDeviceSpeechService)
             .putBoolean(AUTO_SPEAK, autoSpeak)
             .putString(GERMAN_SPEAKER_NAME, germanSpeakerName.trim().ifBlank { "German speaker" })
             .putString(ENGLISH_SPEAKER_NAME, englishSpeakerName.trim().ifBlank { "English speaker" })
+            .putString(BASE_URL, normalizeBaseUrl(baseUrl).ifBlank { OnlineTranslationSettings.DEFAULT_BASE_URL })
             .apply()
     }
 
@@ -130,6 +190,7 @@ class EncryptedOnlineTranslationSettingsStore(context: Context) : OnlineTranslat
 
     private companion object {
         const val ENCRYPTED_API_KEY = "encrypted_api_key"
+        const val BASE_URL = "base_url"
         const val MODEL = "model"
         const val SPEECH_RATE = "speech_rate"
         const val ALLOW_DEVICE_SPEECH_SERVICE = "allow_device_speech_service"
@@ -177,27 +238,51 @@ class UrlConnectionHttpTransport(
 }
 
 /**
- * OpenAI-compatible Chat Completions client for the configured gateway. The gateway URL is not
- * secret; only the user-entered provider credential is stored on the device.
+ * OpenAI-compatible Chat Completions client supporting DeepSeek direct, OpenRouter, or any custom
+ * OpenAI-compatible gateway. Only the user-entered provider credential is encrypted on the device.
  */
 class OpenAiCompatibleTranslationService(
     private val settingsStore: OnlineTranslationSettingsStore,
     private val transport: HttpTransport = UrlConnectionHttpTransport(),
-    private val baseUrl: String = DEFAULT_BASE_URL,
+    private val baseUrlOverride: String? = null,
 ) : CloudTranslationService {
     override suspend fun translate(text: String, direction: TranslationDirection): CloudTranslationResult {
-        val settings = settingsStore.load()
-        if (!settings.isComplete) return CloudTranslationResult.Failure("Online translation needs an API key and model")
+        val loaded = settingsStore.load()
+        val effective = if (baseUrlOverride != null) loaded.copy(baseUrl = baseUrlOverride) else loaded
+        return translateWithSettings(text, direction, effective)
+    }
 
-        val body = buildRequestBody(settings.model, text, direction)
+    override suspend fun testConnection(settings: OnlineTranslationSettings): CloudTranslationResult {
+        val effective = if (baseUrlOverride != null) settings.copy(baseUrl = baseUrlOverride) else settings
+        return translateWithSettings("Hallo", TranslationDirection(Language.GERMAN, Language.ENGLISH), effective)
+    }
+
+    private suspend fun translateWithSettings(
+        text: String,
+        direction: TranslationDirection,
+        settings: OnlineTranslationSettings,
+    ): CloudTranslationResult {
+        if (!settings.hasValidBaseUrl) {
+            return CloudTranslationResult.Failure("Online translation needs a valid http(s) API base URL")
+        }
+        if (settings.apiKey.isBlank() || settings.model.isBlank()) {
+            return CloudTranslationResult.Failure("Online translation needs an API key and model")
+        }
+
+        val normalizedBase = settings.normalizedBaseUrl
+        val body = buildRequestBody(settings.model.trim(), text, direction)
+        val headers = buildMap {
+            put("Authorization", "Bearer ${settings.apiKey.trim()}")
+            put("Content-Type", "application/json")
+            put("Accept", "application/json")
+            if (normalizedBase.contains("openrouter.ai", ignoreCase = true)) {
+                put("X-Title", "Transl")
+            }
+        }
         return try {
             val response = transport.post(
-                url = "${baseUrl.trimEnd('/')}/chat/completions",
-                headers = mapOf(
-                    "Authorization" to "Bearer ${settings.apiKey}",
-                    "Content-Type" to "application/json",
-                    "Accept" to "application/json",
-                ),
+                url = "$normalizedBase/chat/completions",
+                headers = headers,
                 body = body,
             )
             response.toTranslationResult()
@@ -213,12 +298,16 @@ class OpenAiCompatibleTranslationService(
     }
 
     private fun HttpResponse.toTranslationResult(): CloudTranslationResult {
-        if (statusCode !in 200..299) return CloudTranslationResult.Failure("Online translation returned HTTP $statusCode")
+        val apiError = extractErrorMessage(body)
+        if (statusCode !in 200..299) {
+            val detail = apiError?.let { ": $it" }.orEmpty()
+            return CloudTranslationResult.Failure("Online translation returned HTTP $statusCode$detail")
+        }
         val translatedText = responseContent(body)?.trim()
-        return if (translatedText.isNullOrEmpty()) {
-            CloudTranslationResult.Failure("Online translation returned no text")
-        } else {
-            CloudTranslationResult.Success(translatedText)
+        return when {
+            !translatedText.isNullOrEmpty() -> CloudTranslationResult.Success(translatedText)
+            apiError != null -> CloudTranslationResult.Failure("Online translation error: $apiError")
+            else -> CloudTranslationResult.Failure("Online translation returned no text")
         }
     }
 
@@ -240,6 +329,13 @@ class OpenAiCompatibleTranslationService(
         if (choicesStart < 0) return null
         val choiceContent = CONTENT_PATTERN.find(response.substring(choicesStart))?.groupValues?.get(1) ?: return null
         return choiceContent.jsonUnescape()
+    }
+
+    private fun extractErrorMessage(response: String): String? {
+        val errorStart = response.indexOf("\"error\"")
+        if (errorStart < 0) return null
+        val raw = ERROR_MESSAGE_PATTERN.find(response.substring(errorStart))?.groupValues?.get(1) ?: return null
+        return raw.jsonUnescape().trim().takeIf(String::isNotEmpty)?.take(120)
     }
 
     private fun String.jsonEscape(): String = buildString {
@@ -274,9 +370,17 @@ class OpenAiCompatibleTranslationService(
                 'r' -> append('\r')
                 't' -> append('\t')
                 'u' -> {
-                    val hex = this@jsonUnescape.substring(index + 2, index + 6)
-                    append(hex.toInt(16).toChar())
-                    index += 4
+                    val codePoint = if (index + 6 <= this@jsonUnescape.length) {
+                        this@jsonUnescape.substring(index + 2, index + 6).toIntOrNull(16)
+                    } else {
+                        null
+                    }
+                    if (codePoint != null) {
+                        append(codePoint.toChar())
+                        index += 4
+                    } else {
+                        append("\\u")
+                    }
                 }
                 else -> append(escaped)
             }
@@ -285,7 +389,8 @@ class OpenAiCompatibleTranslationService(
     }
 
     companion object {
-        const val DEFAULT_BASE_URL = "https://api.theclawbay.com/v1"
+        val DEFAULT_BASE_URL: String = OnlineTranslationSettings.DEFAULT_BASE_URL
         val CONTENT_PATTERN = Regex("\\\"content\\\"\\s*:\\s*\\\"((?:\\\\.|[^\\\"\\\\])*)\\\"")
+        val ERROR_MESSAGE_PATTERN = Regex("\\\"message\\\"\\s*:\\s*\\\"((?:\\\\.|[^\\\"\\\\])*)\\\"")
     }
 }

@@ -28,9 +28,12 @@ The application has no OpenAI key and must never contain one. Online translation
 
 1. Download the latest `app-debug.apk` from [GitHub Releases](https://github.com/TheDancingDeveloper-org/transl/releases).
 2. On the phone, allow the browser or file manager that downloaded it to install unknown apps, then install the APK. New versions can be installed over earlier versions from this project.
-3. Open **Settings** and enter the API key. The default online model is `gpt-5.4-mini`; change it only if your gateway supports a different model ID.
+3. Open **Settings**, choose a provider preset (**DeepSeek**, **OpenRouter**, or **Custom**), enter your API key, and tap **Test connection** to verify before saving.
+   - **DeepSeek (default):** calls `https://api.deepseek.com/v1` with `deepseek-chat` directly using your DeepSeek API key.
+   - **OpenRouter:** calls `https://openrouter.ai/api/v1`, defaulting to `google/gemini-3.1-flash-lite` (fast, low-latency European language translation). Other good low-latency options on OpenRouter include `deepseek/deepseek-v4-flash` and `tencent/hy-mt2-30b-a3b`.
+   - **Custom:** any OpenAI-compatible `/v1` Chat Completions endpoint and model ID.
 4. For a single turn, hold **Hold to speak**, review or edit the transcript, then press **Translate**.
-5. For a flowing two-person exchange, choose the first speaker and press **Start live conversation**. The app translates after each natural pause and alternates between German and English. Turn on **Auto voice** to read each result aloud.
+5. For a flowing two-person exchange, choose the first speaker and press **Start live conversation**. The app translates after each natural pause, keeps the screen awake while live, and alternates between German and English. Turn on **Auto voice** to read each result aloud.
 
 ## Live conversation behaviour
 
@@ -89,8 +92,8 @@ ML Kit translation is intentionally the initial local translator, not a claim of
 
 ## Online gateway
 
-The app calls the OpenAI-compatible Chat Completions endpoint at `https://api.theclawbay.com/v1/chat/completions`. Its base URL is intentionally not a secret. The API key is entered after install in **Settings** and encrypted with an Android Keystore key; it is not kept in source code, Gradle configuration, Android resources, or the APK.
+The app calls an OpenAI-compatible Chat Completions endpoint (`POST <baseUrl>/chat/completions`). Its base URL is configurable in **Settings** with presets for **DeepSeek** (`https://api.deepseek.com/v1`, default `deepseek-chat`), **OpenRouter** (`https://openrouter.ai/api/v1`, default `google/gemini-3.1-flash-lite`), or any **Custom** OpenAI-compatible gateway. The API key is entered after install in **Settings** and encrypted with an Android Keystore key; it is not kept in source code, Gradle configuration, Android resources, or the APK.
 
-The gateway must accept `POST /chat/completions` with a bearer credential, `model`, and chat `messages`, returning the standard `choices[0].message.content` response. The app defaults to `gpt-5.4-mini`, which can be changed in Settings.
+The endpoint must accept `POST /chat/completions` with a bearer credential, `model`, and chat `messages`, returning the standard `choices[0].message.content` response. Use **Test connection** in Settings to check latency and credentials before saving.
 
 See [PLAN.md](PLAN.md) for the staged implementation plan and acceptance criteria.

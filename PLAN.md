@@ -21,7 +21,7 @@ One Android device, German ↔ English, utterance-based conversation flow. Live 
 
 ## Phase 1 — online-first vertical slice with offline backup
 
-1. [x] Create the authenticated translation client, including a bounded request timeout and encrypted runtime credential storage. The gateway model default is `gpt-5.4-mini` and remains editable.
+1. [x] Create the authenticated translation client, including a bounded request timeout and encrypted runtime credential storage. Provider base URL and model are configurable in Settings (defaulting to direct DeepSeek `deepseek-chat`, with presets for OpenRouter and custom OpenAI-compatible gateways).
 2. [x] Integrate press-and-hold speech input using Android's dedicated on-device recognizer, with an explicit opt-in to the phone speech service when local recognition fails. A bundled German/English Whisper model remains a quality upgrade.
 3. [x] Add push-to-talk recording through the recognizer; the recognizer owns the device audio sample rate and utterance boundary.
 4. [x] Replace the local translation placeholder with ML Kit downloaded German/English models.
@@ -42,7 +42,7 @@ One Android device, German ↔ English, utterance-based conversation flow. Live 
 
 ## Phase 3 — authenticated translation service
 
-1. [x] Use the configured OpenAI-compatible gateway at `https://api.theclawbay.com/v1/chat/completions`; the provider credential is entered after install and encrypted on-device.
+1. [x] Support configurable OpenAI-compatible gateways (defaulting to direct DeepSeek `https://api.deepseek.com/v1`, with one-tap presets for OpenRouter `https://openrouter.ai/api/v1` and custom endpoints); the provider credential is entered after install and encrypted on-device.
 2. [x] Use the standard Chat Completions request/response contract with a user-selectable model.
 3. [x] Implement `CloudTranslationService`, bounded connection/read timeouts, runtime authentication, and graceful local fallback.
 4. [x] Use a translation-only prompt that preserves meaning, names, tone, and uncertainty.

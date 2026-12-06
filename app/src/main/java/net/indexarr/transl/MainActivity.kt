@@ -1,6 +1,7 @@
 package net.indexarr.transl
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -10,11 +11,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 
 class MainActivity : ComponentActivity() {
     private lateinit var translatorViewModel: TranslatorViewModel
-    private lateinit var speechSynthesizer: SpeechSynthesizer
-    private lateinit var speechRecognizer: SpeechRecognizerPort
 
     private val requestMicrophone = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -23,16 +24,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        speechSynthesizer = AndroidSpeechSynthesizer(this)
-        speechRecognizer = AndroidSpeechRecognizer(this)
-        val settingsStore = EncryptedOnlineTranslationSettingsStore(this)
-        translatorViewModel = TranslatorViewModel(
-            localEngine = MlKitLocalTranslationEngine(),
-            cloudService = OpenAiCompatibleTranslationService(settingsStore),
-            speechSynthesizer = speechSynthesizer,
-            speechRecognizer = speechRecognizer,
-            onlineSettingsStore = settingsStore,
-        )
+        translatorViewModel = ViewModelProvider(
+            this,
+            TranslatorViewModelFactory(applicationContext),
+        )[TranslatorViewModel::class.java]
+
         val microphoneGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         translatorViewModel.onMicrophonePermissionResult(microphoneGranted)
@@ -48,9 +44,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onDestroy() {
-        if (::speechSynthesizer.isInitialized) speechSynthesizer.shutdown()
-        if (::speechRecognizer.isInitialized) speechRecognizer.destroy()
-        super.onDestroy()
+    override fun onStop() {
+        if (::translatorViewModel.isInitialized && !isChangingConfigurations) {
+            translatorViewModel.onBackground()
+        }
+        super.onStop()
+    }
+}
+
+private class TranslatorViewModelFactory(
+    private val appContext: Context,
+) : ViewModelProvider.Factory {
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T {
+        val settingsStore = EncryptedOnlineTranslationSettingsStore(appContext)
+        return TranslatorViewModel(
+            localEngine = MlKitLocalTranslationEngine(),
+            cloudService = OpenAiCompatibleTranslationService(settingsStore),
+            speechSynthesizer = AndroidSpeechSynthesizer(appContext),
+            speechRecognizer = AndroidSpeechRecognizer(appContext),
+            onlineSettingsStore = settingsStore,
+        ) as T
     }
 }

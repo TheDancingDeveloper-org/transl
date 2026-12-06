@@ -2,18 +2,19 @@ package net.indexarr.transl
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Handler
+import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import android.os.Build
-import android.os.Looper
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.nl.translate.TranslateLanguage
-import com.google.mlkit.nl.translate.TranslatorOptions
 import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlinx.coroutines.tasks.await
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -25,16 +26,19 @@ import java.util.concurrent.atomic.AtomicLong
  */
 interface LocalTranslationEngine {
     suspend fun translate(text: String, direction: TranslationDirection): String
+    fun close() = Unit
 }
 
 /**
- * A server-owned API boundary. Never ship an OpenAI API key in the Android APK.
+ * A server-owned API boundary. Never ship an API key in the Android APK.
  *
  * The cloud service is attempted first when cloud-preferred mode is selected. Implementations
- * must use a user or device session obtained outside this interface, never an OpenAI API key.
+ * must use a user-entered credential stored encrypted on-device, never a bundled key.
  */
 interface CloudTranslationService {
     suspend fun translate(text: String, direction: TranslationDirection): CloudTranslationResult
+    suspend fun testConnection(settings: OnlineTranslationSettings): CloudTranslationResult =
+        translate("Hallo", TranslationDirection(Language.GERMAN, Language.ENGLISH))
 }
 
 interface SpeechSynthesizer {
@@ -249,22 +253,26 @@ object PlaceholderLocalTranslationEngine : LocalTranslationEngine {
 
 /**
  * Downloads the small language-pair model on first use, then translates entirely on-device.
- * If the model is not already downloaded, this can only become the offline backup after that
- * first download has completed.
+ * Caches one ML Kit client per direction and closes both in [close].
  */
 class MlKitLocalTranslationEngine : LocalTranslationEngine {
+    private val clients = ConcurrentHashMap<TranslationDirection, Translator>()
+
     override suspend fun translate(text: String, direction: TranslationDirection): String {
-        val options = TranslatorOptions.Builder()
-            .setSourceLanguage(direction.source.mlKitCode())
-            .setTargetLanguage(direction.target.mlKitCode())
-            .build()
-        val translator = Translation.getClient(options)
-        return try {
-            translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
-            translator.translate(text).await()
-        } finally {
-            translator.close()
+        val translator = clients.computeIfAbsent(direction) { dir ->
+            val options = TranslatorOptions.Builder()
+                .setSourceLanguage(dir.source.mlKitCode())
+                .setTargetLanguage(dir.target.mlKitCode())
+                .build()
+            Translation.getClient(options)
         }
+        translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
+        return translator.translate(text).await()
+    }
+
+    override fun close() {
+        clients.values.forEach { runCatching { it.close() } }
+        clients.clear()
     }
 
     private fun Language.mlKitCode(): String = when (this) {
@@ -280,23 +288,33 @@ object UnconfiguredCloudTranslationService : CloudTranslationService {
     ): CloudTranslationResult = CloudTranslationResult.Failure("Online translation is not configured")
 }
 
-/** Uses the device's configured TextToSpeech engine; no speech leaves the app by design. */
+/** Uses the device's configured TextToSpeech engine, preferring installed offline voices. */
 class AndroidSpeechSynthesizer(context: Context) : SpeechSynthesizer {
+    @Volatile
     private var ready = false
+    @Volatile
+    private var desiredSpeechRate = OnlineTranslationSettings.DEFAULT_SPEECH_RATE
     private val mainHandler = Handler(Looper.getMainLooper())
     private val utteranceIds = AtomicLong(0)
     private val completionCallbacks = ConcurrentHashMap<String, () -> Unit>()
-    private val textToSpeech = TextToSpeech(context.applicationContext) { status ->
-        ready = status == TextToSpeech.SUCCESS
-    }.apply {
-        setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) = Unit
-            override fun onDone(utteranceId: String?) = complete(utteranceId)
-            @Deprecated("Deprecated in Android")
-            override fun onError(utteranceId: String?) = complete(utteranceId)
-            override fun onError(utteranceId: String?, errorCode: Int) = complete(utteranceId)
-            override fun onStop(utteranceId: String?, interrupted: Boolean) = complete(utteranceId)
-        })
+    private val textToSpeech: TextToSpeech
+
+    init {
+        textToSpeech = TextToSpeech(context.applicationContext) { status ->
+            ready = status == TextToSpeech.SUCCESS
+            if (ready) {
+                textToSpeech.setSpeechRate(desiredSpeechRate)
+            }
+        }.apply {
+            setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) = Unit
+                override fun onDone(utteranceId: String?) = complete(utteranceId)
+                @Deprecated("Deprecated in Android")
+                override fun onError(utteranceId: String?) = complete(utteranceId)
+                override fun onError(utteranceId: String?, errorCode: Int) = complete(utteranceId)
+                override fun onStop(utteranceId: String?, interrupted: Boolean) = complete(utteranceId)
+            })
+        }
     }
 
     override fun speak(text: String, language: Language, onDone: () -> Unit) {
@@ -307,7 +325,18 @@ class AndroidSpeechSynthesizer(context: Context) : SpeechSynthesizer {
 
         val locale = Locale.forLanguageTag(language.localeTag)
         if (textToSpeech.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE) {
-            textToSpeech.language = locale
+            val offlineVoice = runCatching {
+                textToSpeech.voices
+                    ?.filter { !it.isNetworkConnectionRequired && it.locale.language == locale.language }
+                    ?.sortedByDescending { it.locale == locale }
+                    ?.firstOrNull()
+            }.getOrNull()
+            if (offlineVoice != null) {
+                textToSpeech.voice = offlineVoice
+            } else {
+                textToSpeech.language = locale
+            }
+            textToSpeech.setSpeechRate(desiredSpeechRate)
             val utteranceId = "translation-${utteranceIds.incrementAndGet()}"
             completionCallbacks[utteranceId] = onDone
             if (textToSpeech.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId) == TextToSpeech.ERROR) {
@@ -320,10 +349,15 @@ class AndroidSpeechSynthesizer(context: Context) : SpeechSynthesizer {
 
     override fun stop() {
         textToSpeech.stop()
+        completionCallbacks.clear()
     }
 
     override fun setSpeechRate(rate: Float) {
-        textToSpeech.setSpeechRate(rate.coerceIn(MIN_SPEECH_RATE, MAX_SPEECH_RATE))
+        val clamped = rate.coerceIn(MIN_SPEECH_RATE, MAX_SPEECH_RATE)
+        desiredSpeechRate = clamped
+        if (ready) {
+            textToSpeech.setSpeechRate(clamped)
+        }
     }
 
     override fun shutdown() {
