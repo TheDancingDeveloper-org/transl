@@ -383,16 +383,20 @@ private fun Composer(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (viewModel.activeLiveCaptureMode == LiveCaptureMode.ROOM_AUDIO) {
-                        val queuedSuffix = if (viewModel.pendingAudioClips > 0) {
-                            " · ${viewModel.pendingAudioClips} processing"
-                        } else {
-                            ""
+                        val metricsSuffix = buildString {
+                            if (viewModel.pendingAudioClips > 0) {
+                                append(" · ${viewModel.pendingAudioClips} translating")
+                            }
+                            if (viewModel.roomClipsSent > 0) {
+                                append(" · ${viewModel.roomClipsSent} clip")
+                                if (viewModel.roomClipsSent != 1) append("s")
+                            }
                         }
                         val statusLabel = when {
-                            viewModel.state == ConversationState.Speaking -> "Speaking translation…"
-                            viewModel.roomSpeechDetected -> "Hearing speech…$queuedSuffix"
-                            viewModel.state == ConversationState.Translating -> "Translating room clip…$queuedSuffix"
-                            else -> "Listening silently to room (DE ↔ EN)…$queuedSuffix"
+                            viewModel.state == ConversationState.Speaking -> "Speaking translation…$metricsSuffix"
+                            viewModel.roomSpeechDetected -> "Hearing speech…$metricsSuffix"
+                            viewModel.state == ConversationState.Translating -> "Translating room clip…$metricsSuffix"
+                            else -> "Listening silently to room (DE ↔ EN)…$metricsSuffix"
                         }
                         Text(statusLabel, style = MaterialTheme.typography.labelLarge)
                         LinearProgressIndicator(

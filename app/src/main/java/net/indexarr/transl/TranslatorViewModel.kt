@@ -43,6 +43,8 @@ class TranslatorViewModel(
         private set
     var pendingAudioClips by mutableStateOf(0)
         private set
+    var roomClipsSent by mutableStateOf(0)
+        private set
     var lastLiveNotice by mutableStateOf<String?>(null)
         private set
 
@@ -157,6 +159,7 @@ class TranslatorViewModel(
         result = null
         history = emptyList()
         speakers = emptyList()
+        roomClipsSent = 0
         lastLiveNotice = null
         showSettings = false
     }
@@ -166,6 +169,7 @@ class TranslatorViewModel(
         result = null
         history = emptyList()
         speakers = emptyList()
+        roomClipsSent = 0
         lastLiveNotice = null
     }
 
@@ -234,6 +238,7 @@ class TranslatorViewModel(
         roomSpeechDetected = false
         roomAudioLevel = 0f
         pendingAudioClips = 0
+        roomClipsSent = 0
         lastLiveNotice = null
         speechRecognizer.cancel()
         roomAudioCapture.stop()
@@ -256,9 +261,11 @@ class TranslatorViewModel(
         state = ConversationState.Listening
         roomSpeechDetected = false
         roomAudioLevel = 0f
+        roomClipsSent = 0
         roomAudioCapture.start(
             onClipReady = { clip ->
                 if (sessionId != roomAudioSessionId || !liveMode) return@start
+                roomClipsSent += 1
                 pendingAudioClips += 1
                 onLiveAudioClip?.invoke(clip)
             },
@@ -293,11 +300,15 @@ class TranslatorViewModel(
                 if (state != ConversationState.Speaking) {
                     state = ConversationState.Translating
                 }
-                val outcome = cloudService.translateAudio(
-                    audioWav = clip.wavBytes,
-                    knownSpeakers = speakers,
-                    recentContext = history.takeLast(MAX_AUDIO_CONTEXT_TURNS),
-                )
+                val outcome = runCatching {
+                    cloudService.translateAudio(
+                        audioWav = clip.wavBytes,
+                        knownSpeakers = speakers,
+                        recentContext = history.takeLast(MAX_AUDIO_CONTEXT_TURNS),
+                    )
+                }.getOrElse { err ->
+                    CloudAudioTranslationResult.Failure(err.message ?: "Online audio translation failed")
+                }
                 if (!liveMode ||
                     activeLiveCaptureMode != LiveCaptureMode.ROOM_AUDIO ||
                     sessionId != roomAudioSessionId

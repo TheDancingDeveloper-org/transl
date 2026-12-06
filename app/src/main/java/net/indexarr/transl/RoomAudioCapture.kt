@@ -10,7 +10,11 @@ import java.io.ByteArrayOutputStream
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
+import kotlin.math.abs
+import kotlin.math.log10
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 data class CapturedAudioClip(
@@ -61,12 +65,40 @@ object NoOpRoomAudioCapture : RoomAudioCapturePort {
     override fun stop() = Unit
 }
 
-/** Encodes 16-bit mono PCM samples into standard RIFF/WAVE bytes and Base64 strings. */
+/** Encodes 16-bit mono PCM samples into standard RIFF/WAVE bytes, with optional peak normalization. */
 object WavEncoder {
     const val DEFAULT_SAMPLE_RATE_HZ = 16_000
     const val HEADER_SIZE_BYTES = 44
     private const val CHANNELS = 1
     private const val BITS_PER_SAMPLE = 16
+    private const val NORMALIZE_TRIGGER_PEAK = 12_000
+    private const val DEFAULT_TARGET_PEAK = 20_000
+    private const val DEFAULT_MAX_GAIN = 10.0
+
+    fun normalizePcm16(
+        chunks: List<ShortArray>,
+        targetPeak: Int = DEFAULT_TARGET_PEAK,
+        maxGain: Double = DEFAULT_MAX_GAIN,
+    ): List<ShortArray> {
+        var peak = 0
+        for (chunk in chunks) {
+            for (sample in chunk) {
+                val mag = abs(sample.toInt())
+                if (mag > peak) peak = mag
+            }
+        }
+        if (peak <= 0 || peak >= NORMALIZE_TRIGGER_PEAK) return chunks
+        val scale = min(maxGain, targetPeak.toDouble() / peak.toDouble())
+        if (scale <= 1.1) return chunks
+
+        return chunks.map { chunk ->
+            ShortArray(chunk.size) { i ->
+                (chunk[i].toDouble() * scale).roundToInt()
+                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                    .toShort()
+            }
+        }
+    }
 
     fun encodePcm16Mono(
         samples: ShortArray,
@@ -133,37 +165,41 @@ data class SegmenterStep(
 )
 
 /**
- * Pure-Kotlin adaptive Voice Activity Detector (VAD) and utterance segmenter.
+ * Pure-Kotlin minimum-statistics Voice Activity Detector (VAD) and fast-to-live clause segmenter.
  *
- * Tracks a slow EMA ambient noise floor, buffers a pre-roll window so initial syllables are not
- * clipped, uses hysteresis to avoid chopping soft endings, and splits long monologues cleanly on
- * short pauses or at a hard ceiling so live translations stay responsive.
+ * Uses a 2-second sliding window 10th-percentile noise floor so speech never poisons the ambient
+ * floor (even for quiet speakers across a room at -26 dBFS), while steady background noise
+ * (AC/fan/café hum) adapts cleanly with zero false triggers. Emits short 2–6.5s clips at natural
+ * breath boundaries and peak-normalizes quiet clips before WAV encoding.
  */
 class AdaptiveSpeechSegmenter(
     private val config: Config = Config(),
 ) {
     data class Config(
         val sampleRateHz: Int = WavEncoder.DEFAULT_SAMPLE_RATE_HZ,
-        val preRollMs: Long = 320L,
-        val minSpeechOnsetMs: Long = 120L,
-        val minClipSpeechMs: Long = 350L,
-        val endSilenceMs: Long = 850L,
-        val trailingSilenceKeepMs: Long = 200L,
-        val softMaxSpeechMs: Long = 10_000L,
-        val softSplitSilenceMs: Long = 300L,
-        val maxClipDurationMs: Long = 15_000L,
-        val initialNoiseFloorRms: Double = 220.0,
-        val minNoiseFloorRms: Double = 100.0,
+        val preRollMs: Long = 300L,
+        val minSpeechOnsetMs: Long = 80L,
+        val minClipSpeechMs: Long = 280L,
+        val endSilenceMs: Long = 520L,
+        val trailingSilenceKeepMs: Long = 180L,
+        val softMaxSpeechMs: Long = 3_500L,
+        val softSplitSilenceMs: Long = 160L,
+        val maxClipDurationMs: Long = 6_500L,
+        val overlapKeepMs: Long = 240L,
+        val initialNoiseFloorRms: Double = 80.0,
+        val minNoiseFloorRms: Double = 20.0,
         val maxNoiseFloorRms: Double = 1_200.0,
-        val minSpeechRms: Double = 450.0,
-        val minContinueRms: Double = 300.0,
-        val speechThresholdMultiplier: Double = 2.5,
-        val continueThresholdMultiplier: Double = 1.7,
-        val noiseFloorAlpha: Double = 0.08,
+        val minSpeechRms: Double = 85.0,
+        val minContinueRms: Double = 55.0,
+        val speechThresholdMultiplier: Double = 2.2,
+        val continueThresholdMultiplier: Double = 1.45,
+        val noiseWindowFrames: Int = 100,
+        val normalizeClipGain: Boolean = true,
     )
 
     private class TimedFrame(val samples: ShortArray, val durationMs: Long)
 
+    private val rmsWindow = ArrayDeque<Double>()
     private val preRollFrames = ArrayDeque<TimedFrame>()
     private var preRollDurationMs = 0L
 
@@ -187,14 +223,11 @@ class AdaptiveSpeechSegmenter(
         val level = normalizedLevel(rms)
         val timed = TimedFrame(copied, durationMs)
 
+        updateMinimumStatisticsNoiseFloor(rms)
+
         if (!inSpeech) {
             val startThreshold = max(config.minSpeechRms, noiseFloorRms * config.speechThresholdMultiplier)
             if (rms >= startThreshold) {
-                // If the energy is still within plausible ambient-noise bounds, let the floor track
-                // upward gently so a noisy room (fan/café hum) calibrates without false triggers.
-                if (rms <= config.maxNoiseFloorRms) {
-                    updateNoiseFloor(rms, config.noiseFloorAlpha)
-                }
                 onsetFrames.add(timed)
                 onsetDurationMs += durationMs
                 if (onsetDurationMs >= config.minSpeechOnsetMs) {
@@ -224,7 +257,6 @@ class AdaptiveSpeechSegmenter(
                     onsetFrames.clear()
                     onsetDurationMs = 0L
                 }
-                updateNoiseFloor(rms, config.noiseFloorAlpha)
                 pushPreRoll(timed)
             }
             return SegmenterStep(isSpeaking = inSpeech, level = level, completedClip = null)
@@ -237,14 +269,8 @@ class AdaptiveSpeechSegmenter(
         if (rms >= continueThreshold) {
             activeSpeechMs += durationMs
             trailingSilenceMs = 0L
-            if (rms <= config.maxNoiseFloorRms) {
-                updateNoiseFloor(rms, config.noiseFloorAlpha * 0.25)
-            }
         } else {
             trailingSilenceMs += durationMs
-            if (trailingSilenceMs >= 200L) {
-                updateNoiseFloor(rms, config.noiseFloorAlpha * 0.5)
-            }
         }
 
         val hitHardMax = activeDurationMs >= config.maxClipDurationMs
@@ -277,8 +303,37 @@ class AdaptiveSpeechSegmenter(
         trailingSilenceMs = 0L
         inSpeech = false
         if (!preserveNoiseFloor) {
+            rmsWindow.clear()
             noiseFloorRms = config.initialNoiseFloorRms
         }
+    }
+
+    private fun updateMinimumStatisticsNoiseFloor(rms: Double) {
+        rmsWindow.addLast(rms)
+        while (rmsWindow.size > config.noiseWindowFrames) {
+            rmsWindow.removeFirst()
+        }
+        if (rmsWindow.size == 1) {
+            if (rms <= config.maxNoiseFloorRms) {
+                noiseFloorRms = rms.coerceIn(config.minNoiseFloorRms, config.maxNoiseFloorRms)
+            }
+            return
+        }
+        if (rmsWindow.size < STARTUP_CALIBRATION_FRAMES) {
+            val low = rmsWindow.min()
+            if (low <= config.maxNoiseFloorRms) {
+                val target = low.coerceIn(config.minNoiseFloorRms, config.maxNoiseFloorRms)
+                noiseFloorRms = (0.7 * noiseFloorRms + 0.3 * target)
+                    .coerceIn(config.minNoiseFloorRms, config.maxNoiseFloorRms)
+            }
+            return
+        }
+        val sorted = rmsWindow.toDoubleArray().apply { sort() }
+        val p10 = sorted[(sorted.size * 0.10).toInt().coerceIn(0, sorted.lastIndex)]
+        val target = p10.coerceIn(config.minNoiseFloorRms, config.maxNoiseFloorRms)
+        val alpha = if (target < noiseFloorRms) ALPHA_DOWN else ALPHA_UP
+        noiseFloorRms = ((1.0 - alpha) * noiseFloorRms + alpha * target)
+            .coerceIn(config.minNoiseFloorRms, config.maxNoiseFloorRms)
     }
 
     private fun buildAndResetActiveClip(preserveTailForPreRoll: Boolean): CapturedAudioClip? {
@@ -294,7 +349,9 @@ class AdaptiveSpeechSegmenter(
         val clip = if (speechMs >= config.minClipSpeechMs && endIndex > 0) {
             val keptFrames = activeFrames.subList(0, endIndex)
             val keptDurationMs = keptFrames.sumOf { it.durationMs }
-            val wav = WavEncoder.encodePcm16Mono(keptFrames.map { it.samples }, config.sampleRateHz)
+            val rawChunks = keptFrames.map { it.samples }
+            val finalChunks = if (config.normalizeClipGain) WavEncoder.normalizePcm16(rawChunks) else rawChunks
+            val wav = WavEncoder.encodePcm16Mono(finalChunks, config.sampleRateHz)
             CapturedAudioClip(
                 wavBytes = wav,
                 durationMs = keptDurationMs,
@@ -310,7 +367,7 @@ class AdaptiveSpeechSegmenter(
             var kept = 0L
             for (i in activeFrames.lastIndex downTo 0) {
                 val f = activeFrames[i]
-                if (kept + f.durationMs > 120L && collected.isNotEmpty()) break
+                if (kept + f.durationMs > config.overlapKeepMs && collected.isNotEmpty()) break
                 collected.add(f)
                 kept += f.durationMs
             }
@@ -341,12 +398,11 @@ class AdaptiveSpeechSegmenter(
         }
     }
 
-    private fun updateNoiseFloor(rms: Double, alpha: Double) {
-        noiseFloorRms = ((1.0 - alpha) * noiseFloorRms + alpha * rms)
-            .coerceIn(config.minNoiseFloorRms, config.maxNoiseFloorRms)
-    }
-
     companion object {
+        private const val STARTUP_CALIBRATION_FRAMES = 15
+        private const val ALPHA_DOWN = 0.15
+        private const val ALPHA_UP = 0.08
+
         fun computeRms(samples: ShortArray, count: Int = samples.size): Double {
             if (count <= 0) return 0.0
             var sumSquares = 0.0
@@ -357,16 +413,19 @@ class AdaptiveSpeechSegmenter(
             return sqrt(sumSquares / count)
         }
 
+        /** Perceptual dBFS meter mapped from -55 dBFS (0.0) to -6 dBFS (1.0). */
         fun normalizedLevel(rms: Double): Float {
-            if (rms <= 0.0) return 0f
-            return sqrt((rms / 6_000.0).coerceIn(0.0, 1.0)).toFloat()
+            if (rms <= 1.0) return 0f
+            val dbfs = 20.0 * log10(rms / 32_768.0)
+            return ((dbfs + 55.0) / 49.0).coerceIn(0.0, 1.0).toFloat()
         }
     }
 }
 
 /**
  * Silent room microphone capture backed by Android [AudioRecord]. Produces zero system chimes or
- * beeps, runs VAD off the main thread, and delivers completed WAV clips on the main looper.
+ * beeps, prefers [MediaRecorder.AudioSource.MIC] for normal room pickup sensitivity, runs VAD off
+ * the main thread, and delivers peak-normalized WAV clips on the main looper.
  */
 class AndroidRoomAudioCapture(
     private val segmenterConfig: AdaptiveSpeechSegmenter.Config = AdaptiveSpeechSegmenter.Config(),
@@ -507,9 +566,12 @@ class AndroidRoomAudioCapture(
 
     @SuppressLint("MissingPermission")
     private fun createAudioRecord(sampleRate: Int, bufferBytes: Int): AudioRecord? {
+        // Prefer MIC over VOICE_RECOGNITION: Android's VOICE_RECOGNITION disables AGC and uses low
+        // close-talk gain, making room/speaker voices 10–20 dB quieter than normal MIC capture.
         val sources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
         )
         for (source in sources) {
             val candidate = runCatching {

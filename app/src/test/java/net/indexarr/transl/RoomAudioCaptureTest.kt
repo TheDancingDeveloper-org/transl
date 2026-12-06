@@ -10,6 +10,7 @@ import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Base64
+import kotlin.math.abs
 
 class RoomAudioCaptureTest {
     @Test
@@ -54,9 +55,26 @@ class RoomAudioCaptureTest {
     }
 
     @Test
-    fun segmenterIgnoresPureSilenceAndAdaptsNoiseFloor() {
+    fun wavEncoderNormalizesQuietRoomAudioWithoutClippingAndLeavesLoudAudioUntouched() {
+        val quiet = listOf(shortArrayOf(0, 400, -500, 1000, -1000))
+        val boosted = WavEncoder.normalizePcm16(quiet, targetPeak = 20_000, maxGain = 10.0)
+        val boostedPeak = boosted.flatMap { it.asList() }.maxOf { abs(it.toInt()) }
+        assertEquals(10_000, boostedPeak) // 1000 * capped 10x gain = 10,000
+
+        val moderate = listOf(shortArrayOf(0, 2_500, -5_000))
+        val normalizedModerate = WavEncoder.normalizePcm16(moderate, targetPeak = 20_000, maxGain = 10.0)
+        val modPeak = normalizedModerate.flatMap { it.asList() }.maxOf { abs(it.toInt()) }
+        assertEquals(20_000, modPeak)
+
+        val alreadyLoud = listOf(shortArrayOf(0, 15_000, -18_000))
+        val untouched = WavEncoder.normalizePcm16(alreadyLoud)
+        assertArrayEquals(alreadyLoud[0], untouched[0])
+    }
+
+    @Test
+    fun segmenterIgnoresPureSilenceAndAdaptsNoiseFloorDownward() {
         val segmenter = AdaptiveSpeechSegmenter()
-        val quietFrame = constantFrame(amplitude = 120)
+        val quietFrame = constantFrame(amplitude = 45)
 
         repeat(100) { // 2 seconds of quiet room
             val step = segmenter.processFrame(quietFrame)
@@ -64,24 +82,57 @@ class RoomAudioCaptureTest {
             assertNull(step.completedClip)
         }
 
-        assertTrue("Noise floor should adapt down toward ambient room level", segmenter.noiseFloorRms < 160.0)
+        assertTrue("Noise floor should adapt down toward ambient room level", segmenter.noiseFloorRms < 60.0)
+    }
+
+    @Test
+    fun segmenterDetectsQuietFarRoomSpeechWithoutPoisoningNoiseFloor() {
+        val segmenter = AdaptiveSpeechSegmenter()
+        val quiet = constantFrame(55)
+        // Simulates a laptop/TV speaker across a room (~250 RMS, well below v0.4.0's 450 RMS floor)
+        val farSpeech = alternatingFrame(amplitude = 260)
+
+        repeat(25) { assertNull(segmenter.processFrame(quiet).completedClip) }
+
+        // Speak three back-to-back sentences with short pauses; all 3 must emit cleanly
+        val clips = mutableListOf<CapturedAudioClip>()
+        repeat(3) {
+            repeat(30) { // 600 ms speech
+                segmenter.processFrame(farSpeech).completedClip?.let(clips::add)
+            }
+            repeat(35) { // 700 ms pause
+                segmenter.processFrame(quiet).completedClip?.let(clips::add)
+            }
+        }
+
+        assertEquals(3, clips.size)
+        assertTrue("Noise floor must stay near ambient room level", segmenter.noiseFloorRms < 100.0)
+        // Verify emitted WAV was peak-normalized above raw 260 amplitude
+        val buf = ByteBuffer.wrap(clips.first().wavBytes).order(ByteOrder.LITTLE_ENDIAN)
+        var maxSample = 0
+        var offset = WavEncoder.HEADER_SIZE_BYTES
+        while (offset + 1 < clips.first().wavBytes.size) {
+            maxSample = maxOf(maxSample, abs(buf.getShort(offset).toInt()))
+            offset += 2
+        }
+        assertTrue("Quiet room clip should be peak-normalized for Gemini", maxSample >= 2_000)
     }
 
     @Test
     fun segmenterDiscardsShortTransientClicks() {
         val segmenter = AdaptiveSpeechSegmenter()
-        val quiet = constantFrame(100)
+        val quiet = constantFrame(60)
         val loudClick = constantFrame(4_000)
 
         repeat(20) { assertNull(segmenter.processFrame(quiet).completedClip) }
-        repeat(3) { assertNull(segmenter.processFrame(loudClick).completedClip) } // 60 ms click (< 120 ms onset)
-        repeat(60) { assertNull(segmenter.processFrame(quiet).completedClip) }
+        repeat(2) { assertNull(segmenter.processFrame(loudClick).completedClip) } // 40 ms click (< 80 ms onset)
+        repeat(50) { assertNull(segmenter.processFrame(quiet).completedClip) }
     }
 
     @Test
     fun segmenterEmitsWavClipAfterSpeechAndTrailingPauseWithPreRoll() {
         val segmenter = AdaptiveSpeechSegmenter()
-        val quiet = constantFrame(100)
+        val quiet = constantFrame(60)
         val speech = alternatingFrame(amplitude = 3_500)
 
         // 500 ms ambient pre-roll
@@ -96,9 +147,9 @@ class RoomAudioCaptureTest {
         }
         assertTrue(sawSpeaking)
 
-        // 1000 ms pause -> should emit once endSilenceMs (850 ms) is reached
+        // 700 ms pause -> should emit once endSilenceMs (520 ms) is reached
         var emitted: CapturedAudioClip? = null
-        repeat(50) {
+        repeat(35) {
             val step = segmenter.processFrame(quiet)
             if (step.completedClip != null) emitted = step.completedClip
         }
@@ -106,9 +157,8 @@ class RoomAudioCaptureTest {
         val clip = emitted
         assertNotNull(clip)
         assertTrue(clip!!.speechDurationMs >= 700L)
-        // Includes ~320 ms pre-roll + 800 ms speech + <=200 ms trailing silence keep, trimmed well below full 1s pause
         assertTrue("Clip should include pre-roll", clip.durationMs >= 1_000L)
-        assertTrue("Clip should trim excess trailing silence", clip.durationMs <= 1_450L)
+        assertTrue("Clip should trim excess trailing silence", clip.durationMs <= 1_400L)
         assertEquals("RIFF", String(clip.wavBytes, 0, 4))
     }
 
@@ -118,41 +168,41 @@ class RoomAudioCaptureTest {
         val roomHum = alternatingFrame(amplitude = 900)
         val louderVoice = alternatingFrame(amplitude = 5_000)
 
-        // Let adaptive noise floor settle around 900 RMS
-        repeat(120) {
+        // Let minimum-statistics noise floor settle around 900 RMS with zero false triggers
+        repeat(150) {
             val step = segmenter.processFrame(roomHum)
             assertNull(step.completedClip)
         }
-        assertTrue(segmenter.noiseFloorRms > 600.0)
+        assertTrue(segmenter.noiseFloorRms > 700.0)
 
         // Now speak well above the noise floor
-        repeat(35) { segmenter.processFrame(louderVoice) }
+        repeat(30) { segmenter.processFrame(louderVoice) }
         var emitted: CapturedAudioClip? = null
-        repeat(60) {
+        repeat(40) {
             segmenter.processFrame(roomHum).completedClip?.let { emitted = it }
         }
         assertNotNull(emitted)
     }
 
     @Test
-    fun segmenterSoftSplitsLongSpeechOnShortPause() {
+    fun segmenterSoftSplitsLongSpeechOnShortBreathPause() {
         val config = AdaptiveSpeechSegmenter.Config(
             softMaxSpeechMs = 2_000L,
-            softSplitSilenceMs = 200L,
-            endSilenceMs = 850L,
+            softSplitSilenceMs = 160L,
+            endSilenceMs = 520L,
             maxClipDurationMs = 5_000L,
         )
         val segmenter = AdaptiveSpeechSegmenter(config)
-        val quiet = constantFrame(100)
+        val quiet = constantFrame(60)
         val speech = alternatingFrame(amplitude = 3_500)
 
         repeat(15) { segmenter.processFrame(quiet) }
         // 2.2 seconds of continuous speech
         repeat(110) { assertNull(segmenter.processFrame(speech).completedClip) }
 
-        // A short 240 ms pause (well below endSilenceMs=850 ms) should trigger soft split
+        // A short 200 ms breath pause (well below endSilenceMs=520 ms) should trigger soft split
         var emitted: CapturedAudioClip? = null
-        repeat(12) {
+        repeat(10) {
             segmenter.processFrame(quiet).completedClip?.let { emitted = it }
         }
         assertNotNull(emitted)
