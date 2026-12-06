@@ -546,6 +546,11 @@ private fun OnlineSettingsDialog(
                     singleLine = true,
                 )
                 TextButton(onClick = onDeleteLocalData) { Text("Delete all local app data") }
+                Text(
+                    "Transl v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         },
         confirmButton = {

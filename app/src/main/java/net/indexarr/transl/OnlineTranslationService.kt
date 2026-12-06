@@ -111,20 +111,27 @@ class EncryptedOnlineTranslationSettingsStore(context: Context) : OnlineTranslat
         Context.MODE_PRIVATE,
     )
 
-    override fun load() = OnlineTranslationSettings(
-        apiKey = preferences.getString(ENCRYPTED_API_KEY, null)?.let(::decrypt).orEmpty(),
-        model = preferences.getString(MODEL, OnlineTranslationSettings.DEFAULT_MODEL)
-            ?.takeIf(String::isNotBlank) ?: OnlineTranslationSettings.DEFAULT_MODEL,
-        speechRate = preferences.getFloat(SPEECH_RATE, OnlineTranslationSettings.DEFAULT_SPEECH_RATE),
-        allowDeviceSpeechService = preferences.getBoolean(ALLOW_DEVICE_SPEECH_SERVICE, false),
-        autoSpeak = preferences.getBoolean(AUTO_SPEAK, false),
-        germanSpeakerName = preferences.getString(GERMAN_SPEAKER_NAME, null)
-            ?.takeIf(String::isNotBlank) ?: "German speaker",
-        englishSpeakerName = preferences.getString(ENGLISH_SPEAKER_NAME, null)
-            ?.takeIf(String::isNotBlank) ?: "English speaker",
-        baseUrl = preferences.getString(BASE_URL, OnlineTranslationSettings.DEFAULT_BASE_URL)
-            ?.takeIf(String::isNotBlank) ?: OnlineTranslationSettings.DEFAULT_BASE_URL,
-    )
+    override fun load(): OnlineTranslationSettings {
+        val storedBaseUrl = preferences.getString(BASE_URL, null)?.takeIf(String::isNotBlank)
+        val storedModel = preferences.getString(MODEL, null)?.takeIf(String::isNotBlank)
+        val migratedModel = if (storedBaseUrl == null && storedModel == LEGACY_DEFAULT_MODEL) {
+            OnlineTranslationSettings.DEFAULT_MODEL
+        } else {
+            storedModel ?: OnlineTranslationSettings.DEFAULT_MODEL
+        }
+        return OnlineTranslationSettings(
+            apiKey = preferences.getString(ENCRYPTED_API_KEY, null)?.let(::decrypt).orEmpty(),
+            model = migratedModel,
+            speechRate = preferences.getFloat(SPEECH_RATE, OnlineTranslationSettings.DEFAULT_SPEECH_RATE),
+            allowDeviceSpeechService = preferences.getBoolean(ALLOW_DEVICE_SPEECH_SERVICE, false),
+            autoSpeak = preferences.getBoolean(AUTO_SPEAK, false),
+            germanSpeakerName = preferences.getString(GERMAN_SPEAKER_NAME, null)
+                ?.takeIf(String::isNotBlank) ?: "German speaker",
+            englishSpeakerName = preferences.getString(ENGLISH_SPEAKER_NAME, null)
+                ?.takeIf(String::isNotBlank) ?: "English speaker",
+            baseUrl = storedBaseUrl ?: OnlineTranslationSettings.DEFAULT_BASE_URL,
+        )
+    }
 
     override fun save(
         apiKey: String,
@@ -204,6 +211,7 @@ class EncryptedOnlineTranslationSettingsStore(context: Context) : OnlineTranslat
         const val GCM_TAG_LENGTH_BITS = 128
         const val MIN_SPEECH_RATE = 0.5f
         const val MAX_SPEECH_RATE = 2.0f
+        const val LEGACY_DEFAULT_MODEL = "gpt-5.4-mini"
     }
 }
 
