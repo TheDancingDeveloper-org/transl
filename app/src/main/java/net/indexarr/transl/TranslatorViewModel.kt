@@ -195,9 +195,12 @@ class TranslatorViewModel(
         beginListeningInternal()
     }
 
+    fun startLiveMode(onTranscript: (String) -> Unit) =
+        startLiveMode(onTranscript = onTranscript, onAudioClip = {})
+
     fun startLiveMode(
         onTranscript: (String) -> Unit,
-        onAudioClip: (CapturedAudioClip) -> Unit = {},
+        onAudioClip: (CapturedAudioClip) -> Unit,
     ) {
         if (!microphonePermissionGranted) {
             state = ConversationState.Failure("Microphone permission is needed to start live translation.")
