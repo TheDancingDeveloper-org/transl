@@ -9,6 +9,7 @@ coroutines = "1.9.0"
 mlKitTranslate = "17.0.3"
 androidxTestCore = "1.6.1"
 junit = "4.13.2"
+orgJson = "20240303"
 androidxTestExt = "1.2.1"
 espresso = "3.6.1"
 
@@ -28,6 +29,7 @@ kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-cor
 kotlinx-coroutines-play-services = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-play-services", version.ref = "coroutines" }
 google-mlkit-translate = { group = "com.google.mlkit", name = "translate", version.ref = "mlKitTranslate" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
+org-json = { group = "org.json", name = "json", version.ref = "orgJson" }
 androidx-test-core = { group = "androidx.test", name = "core", version.ref = "androidxTestCore" }
 androidx-test-ext-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidxTestExt" }
 androidx-test-espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version.ref = "espresso" }

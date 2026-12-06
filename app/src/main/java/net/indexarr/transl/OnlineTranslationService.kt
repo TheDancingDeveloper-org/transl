@@ -6,6 +6,8 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -28,13 +30,13 @@ enum class TranslationProviderPreset(
         label = "DeepSeek",
         baseUrl = "https://api.deepseek.com/v1",
         defaultModel = "deepseek-chat",
-        helperText = "Direct DeepSeek API subscription (deepseek-chat).",
+        helperText = "Direct DeepSeek API subscription (deepseek-chat; text-only, uses on-device or phone speech recognition).",
     ),
     OPENROUTER(
         label = "OpenRouter",
         baseUrl = "https://openrouter.ai/api/v1",
         defaultModel = "google/gemini-3.1-flash-lite",
-        helperText = "OpenRouter gateway. Fast choices: google/gemini-3.1-flash-lite, deepseek/deepseek-v4-flash, or tencent/hy-mt2-30b-a3b.",
+        helperText = "OpenRouter gateway (recommended for live multi-speaker rooms). Default: google/gemini-3.1-flash-lite with native audio diarization.",
     ),
     CUSTOM(
         label = "Custom",
@@ -63,6 +65,22 @@ fun normalizeBaseUrl(raw: String): String {
     return trimmed
 }
 
+/**
+ * Returns true when the configured endpoint and model accept OpenAI-compatible `input_audio`
+ * content blocks (e.g., Gemini Flash / Flash Lite or audio-native models via OpenRouter).
+ * Direct DeepSeek (`api.deepseek.com`) is text-only and always returns false.
+ */
+fun supportsNativeAudioInput(baseUrl: String, model: String): Boolean {
+    val normalizedBase = normalizeBaseUrl(baseUrl)
+    val lowerModel = model.trim().lowercase()
+    if (lowerModel.isBlank()) return false
+    if (normalizedBase.contains("api.deepseek.com", ignoreCase = true)) return false
+    return lowerModel.contains("gemini") ||
+        lowerModel.contains("audio") ||
+        lowerModel.contains("voxtral") ||
+        lowerModel.contains("omni")
+}
+
 data class OnlineTranslationSettings(
     val apiKey: String,
     val model: String = DEFAULT_MODEL,
@@ -81,6 +99,9 @@ data class OnlineTranslationSettings(
 
     val isComplete: Boolean
         get() = hasValidBaseUrl && apiKey.isNotBlank() && model.isNotBlank()
+
+    val supportsNativeAudio: Boolean
+        get() = isComplete && supportsNativeAudioInput(normalizedBaseUrl, model)
 
     companion object {
         val DEFAULT_BASE_URL: String = TranslationProviderPreset.DEEPSEEK.baseUrl
@@ -223,7 +244,7 @@ interface HttpTransport {
 
 class UrlConnectionHttpTransport(
     private val connectTimeoutMillis: Int = 10_000,
-    private val readTimeoutMillis: Int = 20_000,
+    private val readTimeoutMillis: Int = 30_000,
 ) : HttpTransport {
     override suspend fun post(url: String, headers: Map<String, String>, body: String): HttpResponse =
         withContext(Dispatchers.IO) {
@@ -246,7 +267,8 @@ class UrlConnectionHttpTransport(
 }
 
 /**
- * OpenAI-compatible Chat Completions client supporting DeepSeek direct, OpenRouter, or any custom
+ * OpenAI-compatible Chat Completions client supporting DeepSeek direct, OpenRouter (including
+ * native WAV audio multi-speaker diarization & auto DE ↔ EN translation), or any custom
  * OpenAI-compatible gateway. Only the user-entered provider credential is encrypted on the device.
  */
 class OpenAiCompatibleTranslationService(
@@ -254,6 +276,12 @@ class OpenAiCompatibleTranslationService(
     private val transport: HttpTransport = UrlConnectionHttpTransport(),
     private val baseUrlOverride: String? = null,
 ) : CloudTranslationService {
+    override fun supportsNativeAudio(): Boolean {
+        val loaded = settingsStore.load()
+        val effective = if (baseUrlOverride != null) loaded.copy(baseUrl = baseUrlOverride) else loaded
+        return effective.supportsNativeAudio
+    }
+
     override suspend fun translate(text: String, direction: TranslationDirection): CloudTranslationResult {
         val loaded = settingsStore.load()
         val effective = if (baseUrlOverride != null) loaded.copy(baseUrl = baseUrlOverride) else loaded
@@ -263,6 +291,54 @@ class OpenAiCompatibleTranslationService(
     override suspend fun testConnection(settings: OnlineTranslationSettings): CloudTranslationResult {
         val effective = if (baseUrlOverride != null) settings.copy(baseUrl = baseUrlOverride) else settings
         return translateWithSettings("Hallo", TranslationDirection(Language.GERMAN, Language.ENGLISH), effective)
+    }
+
+    override suspend fun translateAudio(
+        audioWav: ByteArray,
+        knownSpeakers: List<SpeakerProfile>,
+        recentContext: List<TranslationResult>,
+    ): CloudAudioTranslationResult {
+        val loaded = settingsStore.load()
+        val effective = if (baseUrlOverride != null) loaded.copy(baseUrl = baseUrlOverride) else loaded
+        if (!effective.hasValidBaseUrl) {
+            return CloudAudioTranslationResult.Failure("Online translation needs a valid http(s) API base URL")
+        }
+        if (effective.apiKey.isBlank() || effective.model.isBlank()) {
+            return CloudAudioTranslationResult.Failure("Online translation needs an API key and model")
+        }
+        if (!supportsNativeAudioInput(effective.normalizedBaseUrl, effective.model)) {
+            return CloudAudioTranslationResult.Unsupported(
+                "Model ${effective.model.trim()} does not support direct audio input",
+            )
+        }
+        if (audioWav.isEmpty()) {
+            return CloudAudioTranslationResult.NoSpeech
+        }
+
+        val normalizedBase = effective.normalizedBaseUrl
+        val body = buildAudioRequestBody(
+            model = effective.model.trim(),
+            audioWav = audioWav,
+            knownSpeakers = knownSpeakers,
+            recentContext = recentContext,
+        )
+        val headers = requestHeaders(normalizedBase, effective.apiKey)
+        return try {
+            val response = transport.post(
+                url = "$normalizedBase/chat/completions",
+                headers = headers,
+                body = body,
+            )
+            response.toAudioTranslationResult(knownSpeakers)
+        } catch (_: SocketTimeoutException) {
+            CloudAudioTranslationResult.Timeout
+        } catch (_: java.net.SocketException) {
+            CloudAudioTranslationResult.Failure("Online translation is unavailable")
+        } catch (_: java.net.UnknownHostException) {
+            CloudAudioTranslationResult.Failure("Online translation is unavailable")
+        } catch (_: Exception) {
+            CloudAudioTranslationResult.Failure("Online audio translation failed")
+        }
     }
 
     private suspend fun translateWithSettings(
@@ -278,15 +354,8 @@ class OpenAiCompatibleTranslationService(
         }
 
         val normalizedBase = settings.normalizedBaseUrl
-        val body = buildRequestBody(settings.model.trim(), text, direction)
-        val headers = buildMap {
-            put("Authorization", "Bearer ${settings.apiKey.trim()}")
-            put("Content-Type", "application/json")
-            put("Accept", "application/json")
-            if (normalizedBase.contains("openrouter.ai", ignoreCase = true)) {
-                put("X-Title", "Transl")
-            }
-        }
+        val body = buildTextRequestBody(settings.model.trim(), text, direction)
+        val headers = requestHeaders(normalizedBase, settings.apiKey)
         return try {
             val response = transport.post(
                 url = "$normalizedBase/chat/completions",
@@ -305,18 +374,60 @@ class OpenAiCompatibleTranslationService(
         }
     }
 
+    private fun requestHeaders(normalizedBase: String, apiKey: String): Map<String, String> = buildMap {
+        put("Authorization", "Bearer ${apiKey.trim()}")
+        put("Content-Type", "application/json")
+        put("Accept", "application/json")
+        if (normalizedBase.contains("openrouter.ai", ignoreCase = true)) {
+            put("X-Title", "Transl")
+        }
+    }
+
     private fun HttpResponse.toTranslationResult(): CloudTranslationResult {
         val apiError = extractErrorMessage(body)
         if (statusCode !in 200..299) {
             val detail = apiError?.let { ": $it" }.orEmpty()
             return CloudTranslationResult.Failure("Online translation returned HTTP $statusCode$detail")
         }
-        val translatedText = responseContent(body)?.trim()
+        val translatedText = extractChoiceContent(body)?.trim()
         return when {
             !translatedText.isNullOrEmpty() -> CloudTranslationResult.Success(translatedText)
             apiError != null -> CloudTranslationResult.Failure("Online translation error: $apiError")
             else -> CloudTranslationResult.Failure("Online translation returned no text")
         }
+    }
+
+    private fun HttpResponse.toAudioTranslationResult(
+        knownSpeakers: List<SpeakerProfile>,
+    ): CloudAudioTranslationResult {
+        val apiError = extractErrorMessage(body)
+        if (statusCode !in 200..299) {
+            val detail = apiError?.let { ": $it" }.orEmpty()
+            if (isAudioUnsupportedError(statusCode, apiError)) {
+                return CloudAudioTranslationResult.Unsupported(
+                    "Model rejected native audio input (HTTP $statusCode$detail)",
+                )
+            }
+            return CloudAudioTranslationResult.Failure("Online translation returned HTTP $statusCode$detail")
+        }
+        val content = extractChoiceContent(body)?.trim()
+        if (content.isNullOrEmpty()) {
+            return if (apiError != null) {
+                CloudAudioTranslationResult.Failure("Online translation error: $apiError")
+            } else {
+                CloudAudioTranslationResult.NoSpeech
+            }
+        }
+        return parseAudioTranslationContent(content, knownSpeakers)
+    }
+
+    private fun isAudioUnsupportedError(statusCode: Int, errorMessage: String?): Boolean {
+        if (statusCode !in setOf(400, 404, 415, 422)) return false
+        val lower = errorMessage?.lowercase() ?: return false
+        return lower.contains("input_audio") ||
+            lower.contains("audio") ||
+            lower.contains("modality") ||
+            lower.contains("unsupported")
     }
 
     private fun systemPrompt(direction: TranslationDirection) = """
@@ -325,80 +436,225 @@ class OpenAiCompatibleTranslationService(
         Do not explain, add context, or answer the text as a question.
     """.trimIndent()
 
-    private fun buildRequestBody(model: String, text: String, direction: TranslationDirection) = """
-        {"model":"${model.jsonEscape()}","temperature":0.2,"messages":[
-        {"role":"system","content":"${systemPrompt(direction).jsonEscape()}"},
-        {"role":"user","content":"${text.jsonEscape()}"}]}
+    private fun audioSystemPrompt() = """
+        You are a live German ↔ English room conversation transcriber, diarizer, and translator.
+        Listen carefully to the attached WAV audio clip from a shared room microphone.
+        The clip may contain silence/background noise only, one speaker, or multiple speakers speaking German (de) and/or English (en) in any order (including multiple German speakers in a row or mixed DE/EN).
+        For each intelligible spoken utterance in chronological order:
+        1. Detect whether the utterance is German ("de") or English ("en").
+        2. Transcribe the spoken words faithfully in "source_text" in the original language.
+        3. Translate naturally and idiomatically into the other language ("en" if "de", "de" if "en") in "translated_text". Preserve meaning, names, idioms, tone, and uncertainty. Never answer questions or add commentary.
+        4. Diarize the speaker:
+           - Reuse an existing "speaker_id" from the known speakers list when the voice characteristics match.
+           - Otherwise create the next sequential ID ("speaker_1", "speaker_2", ...) and label ("Speaker 1", "Speaker 2", ...).
+           - Include a concise 3-8 word "voice_summary" (e.g. "warm mid-pitch female voice, German") to help recognize the same voice in future clips.
+        If the clip contains only room noise, coughs, sighs, or unintelligible audio, return {"segments":[]}.
+        Respond with ONLY a single valid JSON object (no markdown fences, no extra text) using this exact schema:
+        {"segments":[{"speaker_id":"speaker_1","speaker_label":"Speaker 1","voice_summary":"brief voice cue","source_language":"de","source_text":"...","translated_text":"..."}]}
     """.trimIndent()
 
-    /** Extracts the standard `choices[0].message.content` field without an Android-only JSON API. */
-    private fun responseContent(response: String): String? {
-        val choicesStart = response.indexOf("\"choices\"")
-        if (choicesStart < 0) return null
-        val choiceContent = CONTENT_PATTERN.find(response.substring(choicesStart))?.groupValues?.get(1) ?: return null
-        return choiceContent.jsonUnescape()
+    private fun buildTextRequestBody(model: String, text: String, direction: TranslationDirection): String =
+        JSONObject()
+            .put("model", model)
+            .put("temperature", 0.2)
+            .put(
+                "messages",
+                JSONArray()
+                    .put(JSONObject().put("role", "system").put("content", systemPrompt(direction)))
+                    .put(JSONObject().put("role", "user").put("content", text)),
+            )
+            .toString()
+
+    internal fun buildAudioRequestBody(
+        model: String,
+        audioWav: ByteArray,
+        knownSpeakers: List<SpeakerProfile>,
+        recentContext: List<TranslationResult>,
+    ): String {
+        val contextPrompt = buildString {
+            if (knownSpeakers.isNotEmpty()) {
+                appendLine("Known speakers in this room:")
+                for (speaker in knownSpeakers) {
+                    val voicePart = speaker.voiceSummary.takeIf { it.isNotBlank() }?.let { " | voice=\"$it\"" }.orEmpty()
+                    val langPart = speaker.primaryLanguage?.let { " | lang=${it.code}" }.orEmpty()
+                    appendLine("- ${speaker.id} | name=\"${speaker.displayName}\"$voicePart$langPart")
+                }
+                appendLine()
+            }
+            if (recentContext.isNotEmpty()) {
+                appendLine("Recent conversation turns (for pronoun/topic continuity):")
+                for (turn in recentContext.takeLast(MAX_CONTEXT_TURNS)) {
+                    val speakerTag = turn.speakerId?.let { "$it (${turn.speakerName})" } ?: turn.speakerName
+                    appendLine(
+                        "- [$speakerTag, ${turn.direction.source.code}->${turn.direction.target.code}] " +
+                            "\"${turn.sourceText}\" => \"${turn.translatedText}\"",
+                    )
+                }
+                appendLine()
+            }
+            append("Transcribe, diarize, and translate the attached WAV audio clip into JSON.")
+        }
+
+        val userParts = JSONArray()
+            .put(JSONObject().put("type", "text").put("text", contextPrompt))
+            .put(
+                JSONObject()
+                    .put("type", "input_audio")
+                    .put(
+                        "input_audio",
+                        JSONObject()
+                            .put("data", WavEncoder.encodeBase64(audioWav))
+                            .put("format", "wav"),
+                    ),
+            )
+
+        return JSONObject()
+            .put("model", model)
+            .put("temperature", 0.1)
+            .put(
+                "messages",
+                JSONArray()
+                    .put(JSONObject().put("role", "system").put("content", audioSystemPrompt()))
+                    .put(JSONObject().put("role", "user").put("content", userParts)),
+            )
+            .toString()
+    }
+
+    internal fun parseAudioTranslationContent(
+        rawContent: String,
+        knownSpeakers: List<SpeakerProfile>,
+    ): CloudAudioTranslationResult {
+        val jsonPayload = extractJsonObject(rawContent)
+            ?: return CloudAudioTranslationResult.Failure("Online audio translation returned malformed JSON")
+        val root = runCatching { JSONObject(jsonPayload) }.getOrElse {
+            return CloudAudioTranslationResult.Failure("Online audio translation returned malformed JSON")
+        }
+        val segmentsArray = root.optJSONArray("segments")
+            ?: return CloudAudioTranslationResult.NoSpeech
+
+        val knownById = knownSpeakers.associateBy { normalizeSpeakerId(it.id) }
+        val updatedSpeakers = LinkedHashMap<String, SpeakerProfile>()
+        knownSpeakers.forEach { speaker ->
+            updatedSpeakers[normalizeSpeakerId(speaker.id)] = speaker.copy(id = normalizeSpeakerId(speaker.id))
+        }
+
+        val parsedSegments = mutableListOf<AudioTranslationSegment>()
+        for (i in 0 until segmentsArray.length()) {
+            val item = segmentsArray.optJSONObject(i) ?: continue
+            val sourceText = firstNonBlank(
+                item.optCleanString("source_text"),
+                item.optCleanString("transcript"),
+                item.optCleanString("original_text"),
+            ) ?: continue
+            val translatedText = firstNonBlank(
+                item.optCleanString("translated_text"),
+                item.optCleanString("translation"),
+            ) ?: continue
+
+            val rawSourceLang = item.optCleanString("source_language").ifBlank { item.optCleanString("language") }
+            val rawTargetLang = item.optCleanString("target_language")
+            val sourceLanguage = Language.fromCode(rawSourceLang)
+                ?: Language.fromCode(rawTargetLang)?.other()
+                ?: Language.GERMAN
+            val targetLanguage = sourceLanguage.other()
+
+            val rawSpeakerId = item.optCleanString("speaker_id")
+            val speakerId = normalizeSpeakerId(rawSpeakerId.ifBlank { "speaker_1" })
+            val rawSpeakerLabel = item.optCleanString("speaker_label")
+            val voiceSummary = item.optCleanString("voice_summary").take(120)
+
+            val existingSpeaker = knownById[speakerId] ?: updatedSpeakers[speakerId]
+            val resolvedLabel = existingSpeaker?.displayName?.takeIf { it.isNotBlank() }
+                ?: rawSpeakerLabel.ifBlank { defaultLabelForSpeakerId(speakerId) }
+            val resolvedVoice = voiceSummary.ifBlank { existingSpeaker?.voiceSummary.orEmpty() }
+
+            updatedSpeakers[speakerId] = SpeakerProfile(
+                id = speakerId,
+                displayName = resolvedLabel,
+                voiceSummary = resolvedVoice,
+                primaryLanguage = existingSpeaker?.primaryLanguage ?: sourceLanguage,
+            )
+
+            parsedSegments.add(
+                AudioTranslationSegment(
+                    speakerId = speakerId,
+                    speakerLabel = resolvedLabel,
+                    voiceSummary = resolvedVoice,
+                    sourceLanguage = sourceLanguage,
+                    targetLanguage = targetLanguage,
+                    sourceText = sourceText,
+                    translatedText = translatedText,
+                ),
+            )
+        }
+
+        if (parsedSegments.isEmpty()) {
+            return CloudAudioTranslationResult.NoSpeech
+        }
+        return CloudAudioTranslationResult.Success(
+            segments = parsedSegments,
+            updatedSpeakers = updatedSpeakers.values.toList(),
+        )
+    }
+
+    private fun extractChoiceContent(response: String): String? {
+        val root = runCatching { JSONObject(response) }.getOrNull() ?: return null
+        val choices = root.optJSONArray("choices") ?: return null
+        if (choices.length() == 0) return null
+        val message = choices.optJSONObject(0)?.optJSONObject("message") ?: return null
+        val contentValue = message.opt("content") ?: return null
+        return when (contentValue) {
+            is String -> contentValue
+            is JSONArray -> buildString {
+                for (i in 0 until contentValue.length()) {
+                    val part = contentValue.optJSONObject(i) ?: continue
+                    val text = part.optString("text", "")
+                    if (text.isNotEmpty()) append(text)
+                }
+            }.takeIf { it.isNotEmpty() }
+            else -> null
+        }
     }
 
     private fun extractErrorMessage(response: String): String? {
-        val errorStart = response.indexOf("\"error\"")
-        if (errorStart < 0) return null
-        val raw = ERROR_MESSAGE_PATTERN.find(response.substring(errorStart))?.groupValues?.get(1) ?: return null
-        return raw.jsonUnescape().trim().takeIf(String::isNotEmpty)?.take(120)
+        val root = runCatching { JSONObject(response) }.getOrNull() ?: return null
+        val errorObj = root.optJSONObject("error") ?: return null
+        val raw = errorObj.optCleanString("message")
+        return raw.takeIf(String::isNotEmpty)?.take(120)
     }
 
-    private fun String.jsonEscape(): String = buildString {
-        this@jsonEscape.forEach { character ->
-            when (character) {
-                '\\' -> append("\\\\")
-                '"' -> append("\\\"")
-                '\b' -> append("\\b")
-                '\u000C' -> append("\\f")
-                '\n' -> append("\\n")
-                '\r' -> append("\\r")
-                '\t' -> append("\\t")
-                else -> if (character.code < 0x20) append("\\u%04x".format(character.code)) else append(character)
+    private fun JSONObject.optCleanString(key: String): String =
+        if (isNull(key)) "" else optString(key, "").trim()
+
+    private fun extractJsonObject(raw: String): String? {
+        var cleaned = raw.trim()
+        if (cleaned.startsWith("```")) {
+            cleaned = cleaned.removePrefix("```json").removePrefix("```JSON").removePrefix("```").trim()
+            if (cleaned.endsWith("```")) {
+                cleaned = cleaned.removeSuffix("```").trim()
             }
         }
+        val firstBrace = cleaned.indexOf('{')
+        val lastBrace = cleaned.lastIndexOf('}')
+        if (firstBrace < 0 || lastBrace <= firstBrace) return null
+        return cleaned.substring(firstBrace, lastBrace + 1)
     }
 
-    private fun String.jsonUnescape(): String = buildString {
-        var index = 0
-        while (index < this@jsonUnescape.length) {
-            val character = this@jsonUnescape[index]
-            if (character != '\\' || index == this@jsonUnescape.lastIndex) {
-                append(character)
-                index += 1
-                continue
-            }
-            when (val escaped = this@jsonUnescape[index + 1]) {
-                '"', '\\', '/' -> append(escaped)
-                'b' -> append('\b')
-                'f' -> append('\u000C')
-                'n' -> append('\n')
-                'r' -> append('\r')
-                't' -> append('\t')
-                'u' -> {
-                    val codePoint = if (index + 6 <= this@jsonUnescape.length) {
-                        this@jsonUnescape.substring(index + 2, index + 6).toIntOrNull(16)
-                    } else {
-                        null
-                    }
-                    if (codePoint != null) {
-                        append(codePoint.toChar())
-                        index += 4
-                    } else {
-                        append("\\u")
-                    }
-                }
-                else -> append(escaped)
-            }
-            index += 2
-        }
+    private fun normalizeSpeakerId(raw: String): String {
+        val cleaned = raw.trim().lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')
+        return cleaned.ifBlank { "speaker_1" }
     }
+
+    private fun defaultLabelForSpeakerId(speakerId: String): String {
+        val number = Regex("(\\d+)$").find(speakerId)?.groupValues?.get(1)
+        return if (number != null) "Speaker $number" else speakerId.replace('_', ' ').replaceFirstChar { it.uppercase() }
+    }
+
+    private fun firstNonBlank(vararg values: String): String? =
+        values.map(String::trim).firstOrNull(String::isNotEmpty)
 
     companion object {
         val DEFAULT_BASE_URL: String = OnlineTranslationSettings.DEFAULT_BASE_URL
-        val CONTENT_PATTERN = Regex("\\\"content\\\"\\s*:\\s*\\\"((?:\\\\.|[^\\\"\\\\])*)\\\"")
-        val ERROR_MESSAGE_PATTERN = Regex("\\\"message\\\"\\s*:\\s*\\\"((?:\\\\.|[^\\\"\\\\])*)\\\"")
+        private const val MAX_CONTEXT_TURNS = 6
     }
 }

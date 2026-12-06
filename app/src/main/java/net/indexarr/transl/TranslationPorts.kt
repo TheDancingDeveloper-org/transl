@@ -5,11 +5,15 @@ import android.content.Intent
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.speech.ModelDownloadListener
 import android.speech.RecognitionListener
+import android.speech.RecognitionSupport
+import android.speech.RecognitionSupportCallback
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import androidx.annotation.RequiresApi
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
@@ -36,7 +40,17 @@ interface LocalTranslationEngine {
  * must use a user-entered credential stored encrypted on-device, never a bundled key.
  */
 interface CloudTranslationService {
+    fun supportsNativeAudio(): Boolean = false
+
     suspend fun translate(text: String, direction: TranslationDirection): CloudTranslationResult
+
+    suspend fun translateAudio(
+        audioWav: ByteArray,
+        knownSpeakers: List<SpeakerProfile>,
+        recentContext: List<TranslationResult>,
+    ): CloudAudioTranslationResult =
+        CloudAudioTranslationResult.Unsupported("Direct audio translation is not supported by this provider")
+
     suspend fun testConnection(settings: OnlineTranslationSettings): CloudTranslationResult =
         translate("Hallo", TranslationDirection(Language.GERMAN, Language.ENGLISH))
 }
@@ -70,14 +84,21 @@ interface SpeechRecognizerPort {
 }
 
 /**
- * Uses Android's dedicated on-device recognizer when one is installed. A caller can explicitly
- * select the phone's regular speech service when on-device recognition fails; that service may
- * send microphone audio to its provider.
+ * Uses Android's dedicated on-device recognizer when one is installed. On Android 13+ (API 33+),
+ * checks installed/pending/supported on-device languages via `checkRecognitionSupport`, matches
+ * regional variants (e.g. `en-GB` for English or `de_DE` for German), triggers offline model
+ * downloads via `triggerModelDownload` when available, and rescues partial transcripts if the
+ * recognizer ends with a transient empty/timeout error.
+ *
+ * A caller can explicitly select the phone's regular speech service when on-device recognition
+ * fails; that service may send microphone audio to its provider.
  */
 class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
     private val appContext = context.applicationContext
     private var recognizer: SpeechRecognizer? = null
     private var recognizerKind: RecognizerKind? = null
+    private val attemptCounter = AtomicLong(0)
+    private val resolvedOnDeviceLocales = ConcurrentHashMap<Language, String>()
 
     override fun start(
         language: Language,
@@ -87,42 +108,277 @@ class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
         onFinalTranscript: (String) -> Unit,
         onError: (SpeechRecognitionError) -> Unit,
     ) {
-        obtainRecognizer(allowDeviceSpeechService, onError)?.apply {
-            setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: android.os.Bundle?) = Unit
-                override fun onBeginningOfSpeech() = Unit
-                override fun onRmsChanged(rmsdB: Float) = Unit
-                override fun onBufferReceived(buffer: ByteArray?) = Unit
-                override fun onEndOfSpeech() = Unit
-                override fun onEvent(eventType: Int, params: android.os.Bundle?) = Unit
+        val attemptId = attemptCounter.incrementAndGet()
+        val activeRecognizer = obtainRecognizer(allowDeviceSpeechService, onError) ?: return
+        val kind = recognizerKind ?: return
 
-                override fun onError(error: Int) {
-                    onError(error.asRecognitionError())
-                }
+        if (kind == RecognizerKind.ON_DEVICE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val cachedLocale = resolvedOnDeviceLocales[language]
+            if (cachedLocale != null) {
+                startListeningWithLocale(
+                    activeRecognizer = activeRecognizer,
+                    attemptId = attemptId,
+                    localeTag = cachedLocale,
+                    preferOffline = true,
+                    continuous = continuous,
+                    onPartialTranscript = onPartialTranscript,
+                    onFinalTranscript = onFinalTranscript,
+                    onError = { err ->
+                        // If a previously cached locale suddenly reports unavailable, clear cache.
+                        if (!err.recoverable) resolvedOnDeviceLocales.remove(language)
+                        onError(err)
+                    },
+                )
+            } else {
+                checkAndStartOnDevice(
+                    activeRecognizer = activeRecognizer,
+                    attemptId = attemptId,
+                    language = language,
+                    continuous = continuous,
+                    onPartialTranscript = onPartialTranscript,
+                    onFinalTranscript = onFinalTranscript,
+                    onError = onError,
+                )
+            }
+        } else {
+            startListeningWithLocale(
+                activeRecognizer = activeRecognizer,
+                attemptId = attemptId,
+                localeTag = language.localeTag,
+                preferOffline = kind == RecognizerKind.ON_DEVICE,
+                continuous = continuous,
+                onPartialTranscript = onPartialTranscript,
+                onFinalTranscript = onFinalTranscript,
+                onError = onError,
+            )
+        }
+    }
 
-                override fun onPartialResults(partialResults: android.os.Bundle?) {
-                    partialResults?.bestTranscript()?.let(onPartialTranscript)
-                }
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun checkAndStartOnDevice(
+        activeRecognizer: SpeechRecognizer,
+        attemptId: Long,
+        language: Language,
+        continuous: Boolean,
+        onPartialTranscript: (String) -> Unit,
+        onFinalTranscript: (String) -> Unit,
+        onError: (SpeechRecognitionError) -> Unit,
+    ) {
+        val probeIntent = buildRecognizerIntent(
+            localeTag = language.localeTag,
+            preferOffline = true,
+            continuous = continuous,
+        )
+        runCatching {
+            activeRecognizer.checkRecognitionSupport(
+                probeIntent,
+                appContext.mainExecutor,
+                object : RecognitionSupportCallback {
+                    override fun onSupportResult(recognitionSupport: RecognitionSupport) {
+                        if (attemptCounter.get() != attemptId) return
+                        when (
+                            val decision = SpeechLocaleMatcher.decideOnDeviceSupport(
+                                requested = language,
+                                installed = recognitionSupport.installedOnDeviceLanguages,
+                                pending = recognitionSupport.pendingOnDeviceLanguages,
+                                supported = recognitionSupport.supportedOnDeviceLanguages,
+                            )
+                        ) {
+                            is RecognitionSupportDecision.Ready -> {
+                                resolvedOnDeviceLocales[language] = decision.resolvedLocaleTag
+                                startListeningWithLocale(
+                                    activeRecognizer = activeRecognizer,
+                                    attemptId = attemptId,
+                                    localeTag = decision.resolvedLocaleTag,
+                                    preferOffline = true,
+                                    continuous = continuous,
+                                    onPartialTranscript = onPartialTranscript,
+                                    onFinalTranscript = onFinalTranscript,
+                                    onError = onError,
+                                )
+                            }
+                            is RecognitionSupportDecision.Downloading -> {
+                                onError(
+                                    SpeechRecognitionError(
+                                        "Offline ${language.label} speech model (${decision.localeTag}) is " +
+                                            "downloading. Try again shortly, or enable “Use phone speech " +
+                                            "service” in Settings.",
+                                        recoverable = false,
+                                    ),
+                                )
+                            }
+                            is RecognitionSupportDecision.DownloadRequired -> {
+                                triggerOfflineModelDownload(
+                                    activeRecognizer = activeRecognizer,
+                                    localeTag = decision.localeTag,
+                                    language = language,
+                                    onError = onError,
+                                )
+                            }
+                            RecognitionSupportDecision.Unsupported -> {
+                                onError(
+                                    SpeechRecognitionError(
+                                        "On-device ${language.label} speech recognition is not supported on " +
+                                            "this phone. Enable “Use phone speech service” in Settings, or " +
+                                            "use OpenRouter for live room audio.",
+                                        recoverable = false,
+                                    ),
+                                )
+                            }
+                        }
+                    }
 
-                override fun onResults(results: android.os.Bundle?) {
-                    results?.bestTranscript()?.let(onFinalTranscript)
-                        ?: onError(SpeechRecognitionError("No speech was recognised", recoverable = true))
-                }
-            })
-            startListening(
-                Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, language.localeTag)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, language.localeTag)
-                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                    if (continuous) {
-                        // These are hints; the installed recognition service still owns the
-                        // utterance boundary and may ignore them.
-                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_200L)
-                        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 700L)
+                    override fun onError(error: Int) {
+                        if (attemptCounter.get() != attemptId) return
+                        // Some OEM recognizers fail checkRecognitionSupport even when startListening works.
+                        startListeningWithLocale(
+                            activeRecognizer = activeRecognizer,
+                            attemptId = attemptId,
+                            localeTag = language.localeTag,
+                            preferOffline = true,
+                            continuous = continuous,
+                            onPartialTranscript = onPartialTranscript,
+                            onFinalTranscript = onFinalTranscript,
+                            onError = onError,
+                        )
                     }
                 },
             )
+        }.onFailure {
+            if (attemptCounter.get() != attemptId) return
+            startListeningWithLocale(
+                activeRecognizer = activeRecognizer,
+                attemptId = attemptId,
+                localeTag = language.localeTag,
+                preferOffline = true,
+                continuous = continuous,
+                onPartialTranscript = onPartialTranscript,
+                onFinalTranscript = onFinalTranscript,
+                onError = onError,
+            )
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun triggerOfflineModelDownload(
+        activeRecognizer: SpeechRecognizer,
+        localeTag: String,
+        language: Language,
+        onError: (SpeechRecognitionError) -> Unit,
+    ) {
+        val downloadIntent = buildRecognizerIntent(
+            localeTag = localeTag,
+            preferOffline = true,
+            continuous = false,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching {
+                activeRecognizer.triggerModelDownload(
+                    downloadIntent,
+                    appContext.mainExecutor,
+                    object : ModelDownloadListener {
+                        override fun onProgress(completedPercent: Int) = Unit
+                        override fun onSuccess() {
+                            resolvedOnDeviceLocales[language] = localeTag
+                        }
+                        override fun onScheduled() = Unit
+                        override fun onError(error: Int) = Unit
+                    },
+                )
+            }
+        } else {
+            runCatching { activeRecognizer.triggerModelDownload(downloadIntent) }
+        }
+        onError(
+            SpeechRecognitionError(
+                "Requested download of the offline ${language.label} speech model ($localeTag). " +
+                    "Try again in a moment, or enable “Use phone speech service” in Settings.",
+                recoverable = false,
+            ),
+        )
+    }
+
+    private fun startListeningWithLocale(
+        activeRecognizer: SpeechRecognizer,
+        attemptId: Long,
+        localeTag: String,
+        preferOffline: Boolean,
+        continuous: Boolean,
+        onPartialTranscript: (String) -> Unit,
+        onFinalTranscript: (String) -> Unit,
+        onError: (SpeechRecognitionError) -> Unit,
+    ) {
+        var latestPartial: String? = null
+        var settled = false
+
+        activeRecognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: android.os.Bundle?) = Unit
+            override fun onBeginningOfSpeech() = Unit
+            override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+            override fun onEndOfSpeech() = Unit
+            override fun onEvent(eventType: Int, params: android.os.Bundle?) = Unit
+
+            override fun onError(error: Int) {
+                if (settled || attemptCounter.get() != attemptId) return
+                settled = true
+                val rescued = PartialTranscriptRescue.rescue(error, latestPartial)
+                if (rescued != null) {
+                    onFinalTranscript(rescued)
+                } else {
+                    onError(error.asRecognitionError())
+                }
+            }
+
+            override fun onPartialResults(partialResults: android.os.Bundle?) {
+                if (settled || attemptCounter.get() != attemptId) return
+                partialResults?.bestTranscript()?.let { transcript ->
+                    latestPartial = transcript
+                    onPartialTranscript(transcript)
+                }
+            }
+
+            override fun onResults(results: android.os.Bundle?) {
+                if (settled || attemptCounter.get() != attemptId) return
+                settled = true
+                val finalText = PartialTranscriptRescue.rescueFinalResult(
+                    finalTranscript = results?.bestTranscript(),
+                    latestPartial = latestPartial,
+                )
+                if (finalText != null) {
+                    onFinalTranscript(finalText)
+                } else {
+                    onError(SpeechRecognitionError("No speech was recognised", recoverable = true))
+                }
+            }
+        })
+        activeRecognizer.startListening(
+            buildRecognizerIntent(
+                localeTag = localeTag,
+                preferOffline = preferOffline,
+                continuous = continuous,
+            ),
+        )
+    }
+
+    private fun buildRecognizerIntent(
+        localeTag: String,
+        preferOffline: Boolean,
+        continuous: Boolean,
+    ): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
+        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        if (preferOffline) {
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+        if (continuous) {
+            // These are hints; the installed recognition service still owns the
+            // utterance boundary and may ignore them.
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1_200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 700L)
         }
     }
 
@@ -160,6 +416,7 @@ class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
             existing.destroy()
             recognizer = null
             recognizerKind = null
+            resolvedOnDeviceLocales.clear()
         }
 
         val created = when (kind) {
@@ -200,13 +457,16 @@ class AndroidSpeechRecognizer(context: Context) : SpeechRecognizerPort {
     }
 
     override fun cancel() {
+        attemptCounter.incrementAndGet()
         recognizer?.cancel()
     }
 
     override fun destroy() {
+        attemptCounter.incrementAndGet()
         recognizer?.destroy()
         recognizer = null
         recognizerKind = null
+        resolvedOnDeviceLocales.clear()
     }
 
     private enum class RecognizerKind { DEVICE_SERVICE, ON_DEVICE }

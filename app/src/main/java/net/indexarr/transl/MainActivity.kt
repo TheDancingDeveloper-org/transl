@@ -64,6 +64,7 @@ private class TranslatorViewModelFactory(
             speechSynthesizer = AndroidSpeechSynthesizer(appContext),
             speechRecognizer = AndroidSpeechRecognizer(appContext),
             onlineSettingsStore = settingsStore,
+            roomAudioCapture = AndroidRoomAudioCapture(),
         ) as T
     }
 }

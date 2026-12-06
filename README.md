@@ -1,25 +1,27 @@
-# TransI — online-first German ↔ English conversation translator
+# Transl — online-first German ↔ English conversation translator
 
-An Android-only German ↔ English translator designed for long-running, two-person conversations.
+An Android-only German ↔ English translator designed for long-running, multi-speaker room and two-person conversations.
 
 ```text
-microphone → Android speech recognizer → authenticated translation service → text + device TTS
-                                             └→ on-device German/English translation when unavailable
+Live room mode (OpenRouter + Gemini native audio):
+  silent AudioRecord → adaptive VAD + WAV clip → OpenRouter (google/gemini-3.1-flash-lite) → diarized DE ↔ EN turns + optional TTS
+
+Single-turn / DeepSeek / offline mode:
+  microphone → Android speech recognizer (API 33+ locale matching & download) → translation service / ML Kit backup → text + device TTS
 ```
 
-The application has no OpenAI key and must never contain one. Online translation is a deliberately separate interface that calls an authenticated service you operate. The device falls back to its local translator when that service is unavailable, times out, or returns an error.
+The application has no bundled API key and must never contain one. Online translation is a deliberately separate interface that calls an authenticated service you operate. The device falls back to its local ML Kit translator for text turns when that service is unavailable, times out, or returns an error.
 
 ## What it does today
 
 - Kotlin + Jetpack Compose Android app (Android 8 / API 26 or newer).
-- A scrollable conversation timeline with source and translated text grouped into attributed speaker turns.
-- Configurable names for the German- and English-speaking participants.
-- **Live conversation** mode: listen for a natural utterance, translate it, switch to the other language, and immediately listen for the next turn.
-- Optional **Auto voice** mode that speaks every translation and resumes live listening only after playback finishes.
-- Direction switch, editable transcript, online-first or offline-only routing, result replay/copy, and up to 100 session-only conversation turns.
-- Push-to-talk recognition with two explicit choices:
-  - **On-device recognition** (default), where Android provides a compatible local recognizer.
-  - **Phone speech service**, selected in Settings when on-device recognition fails. This may send microphone audio to the phone’s configured provider.
+- **Live multi-speaker room mode (OpenRouter native audio):** silent `AudioRecord` capture (zero system beeps) + adaptive Voice Activity Detection (VAD) + 16 kHz mono WAV encoding sent to OpenRouter (`google/gemini-3.1-flash-lite` by default).
+  - Automatically detects German vs English per utterance (no manual DE/EN flipping; handles multiple German speakers in a row or mixed DE/EN).
+  - Multi-speaker diarization/attribution (`Speaker 1`, `Speaker 2`, …) with concise voice cues carried across clips and **tap-to-rename speaker chips** in the UI.
+- **Turn-based live & push-to-talk mode (DeepSeek / offline):** Android `SpeechRecognizer` with Android 13+ `checkRecognitionSupport` / `triggerModelDownload`, regional locale matching (`en-GB`, `de_DE`, etc.), and partial-transcript rescue so spoken words aren't discarded on transient errors.
+- A scrollable conversation timeline with source and translated text grouped into attributed speaker turns (up to 100 session-only turns).
+- Optional **Auto voice** mode that speaks each translation and pauses microphone capture until playback finishes.
+- Direction switch, editable transcript, online-first or offline-only routing, and result replay/copy.
 - ML Kit on-device German/English translation backup. Its language-pair model downloads on first use.
 - Android Text-to-Speech, with `de-DE` or `en-US` selected to match the result language.
 - Runtime API key storage encrypted by Android Keystore; no key is packaged with the app.
@@ -84,11 +86,12 @@ ML Kit translation is intentionally the initial local translator, not a claim of
 ## Privacy and cloud behaviour
 
 - Default is **Online first, offline backup**. Users can choose **Offline only** before translating.
-- Online translation sends only each finished source transcript and direction—not continuous microphone audio. Live mode does not change this translation boundary.
+- When using **OpenRouter** with an audio-capable model (default `google/gemini-3.1-flash-lite`) in **Live conversation** mode, short VAD-segmented spoken WAV clips (plus known speaker labels and recent conversation context) are sent to OpenRouter for automatic DE ↔ EN transcription, diarization, and translation.
+- When using **DeepSeek** (`deepseek-chat`), **Hold to speak**, or typed turns, online translation sends only each finished source transcript and direction—not microphone audio.
 - On-device speech recognition keeps microphone audio on-device to the extent guaranteed by the installed Android recognition service. Enabling the explicit **phone speech service** fallback may send audio to that service’s provider.
 - Do not log transcripts on the proxy by default.
 - The app visibly labels online results and local fallback results, and remains usable without a network connection once offline models are installed.
-- Conversation turns are kept only in memory for the current app session. **Delete all local app data** clears the encrypted provider credential, settings, transcript, result, and session history.
+- Conversation turns and speaker profiles are kept only in memory for the current app session. **Delete all local app data** clears the encrypted provider credential, settings, transcript, result, speakers, and session history.
 
 ## Online gateway
 

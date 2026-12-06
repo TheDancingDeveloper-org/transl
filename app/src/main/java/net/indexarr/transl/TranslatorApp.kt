@@ -1,5 +1,6 @@
 package net.indexarr.transl
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -22,6 +23,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -29,6 +31,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -63,6 +66,7 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
     val microphoneInteraction = remember { MutableInteractionSource() }
     val microphonePressed by microphoneInteraction.collectIsPressedAsState()
     var wasMicrophonePressed by remember { mutableStateOf(false) }
+    var renamingSpeaker by remember { mutableStateOf<SpeakerProfile?>(null) }
 
     DisposableEffect(view, viewModel.liveMode) {
         view.keepScreenOn = viewModel.liveMode
@@ -92,16 +96,24 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
         ConversationControls(
             viewModel = viewModel,
             onStartLive = {
-                viewModel.startLiveMode { scope.launch { viewModel.translateLiveTranscript() } }
+                viewModel.startLiveMode(
+                    onTranscript = { scope.launch { viewModel.translateLiveTranscript() } },
+                    onAudioClip = { clip -> scope.launch { viewModel.translateLiveAudioClip(clip) } },
+                )
             },
+            onSpeakerClick = { speaker -> renamingSpeaker = speaker },
         )
 
         if (viewModel.history.isEmpty()) {
             EmptyConversation(
                 liveMode = viewModel.liveMode,
+                roomAudioMode = viewModel.isNativeAudioLiveAvailable,
                 modifier = Modifier.weight(1f),
             )
         } else {
+            val speakerIndexById = remember(viewModel.speakers) {
+                viewModel.speakers.mapIndexed { idx, sp -> sp.id to idx }.toMap()
+            }
             LazyColumn(
                 state = listState,
                 modifier = Modifier
@@ -112,10 +124,15 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
             ) {
                 item { Spacer(Modifier.height(2.dp)) }
                 items(viewModel.history) { entry ->
+                    val linkedSpeaker = entry.speakerId?.let { id ->
+                        viewModel.speakers.firstOrNull { it.id == id }
+                    }
                     ConversationTurn(
                         entry = entry,
+                        speakerIndex = entry.speakerId?.let { speakerIndexById[it] } ?: 0,
                         onSpeak = { viewModel.speakTranslation(entry) },
                         onCopy = { clipboard.setText(AnnotatedString(entry.translatedText)) },
+                        onRenameSpeaker = linkedSpeaker?.let { sp -> { renamingSpeaker = sp } },
                     )
                 }
                 item { Spacer(Modifier.height(4.dp)) }
@@ -126,6 +143,17 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
             viewModel = viewModel,
             microphoneInteraction = microphoneInteraction,
             onTranslate = { scope.launch { viewModel.translateDraft() } },
+        )
+    }
+
+    renamingSpeaker?.let { speaker ->
+        RenameSpeakerDialog(
+            speaker = speaker,
+            onDismiss = { renamingSpeaker = null },
+            onSave = { newName ->
+                viewModel.renameSpeaker(speaker.id, newName)
+                renamingSpeaker = null
+            },
         )
     }
 
@@ -142,12 +170,17 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ConversationControls(
     viewModel: TranslatorViewModel,
     onStartLive: () -> Unit,
+    onSpeakerClick: (SpeakerProfile) -> Unit,
 ) {
     val activeProvider = TranslationProviderPreset.matching(viewModel.onlineSettings.baseUrl)
+    val inRoomAudioLive = viewModel.liveMode && viewModel.activeLiveCaptureMode == LiveCaptureMode.ROOM_AUDIO
+    val roomAudioReady = viewModel.isNativeAudioLiveAvailable
+
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -161,20 +194,30 @@ private fun ConversationControls(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        viewModel.currentSpeakerName(),
+                        if (inRoomAudioLive || roomAudioReady) {
+                            "Multi-speaker room"
+                        } else {
+                            viewModel.currentSpeakerName()
+                        },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        "${viewModel.direction.source.label} → ${viewModel.direction.target.label}",
+                        if (inRoomAudioLive || roomAudioReady) {
+                            "Auto DE ↔ EN · silent room mic"
+                        } else {
+                            "${viewModel.direction.source.label} → ${viewModel.direction.target.label}"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                OutlinedButton(
-                    onClick = viewModel::reverseDirection,
-                    enabled = viewModel.state != ConversationState.Translating &&
-                        viewModel.state != ConversationState.Speaking,
-                ) { Text("Swap speaker") }
+                if (!inRoomAudioLive) {
+                    OutlinedButton(
+                        onClick = viewModel::reverseDirection,
+                        enabled = viewModel.state != ConversationState.Translating &&
+                            viewModel.state != ConversationState.Speaking,
+                    ) { Text(if (roomAudioReady) "${viewModel.direction.source.code.uppercase()} → ${viewModel.direction.target.code.uppercase()}" else "Swap speaker") }
+                }
             }
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -199,6 +242,29 @@ private fun ConversationControls(
                     label = { Text("Auto voice") },
                 )
             }
+            if (viewModel.speakers.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "Speakers (tap to rename)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        viewModel.speakers.forEach { speaker ->
+                            AssistChip(
+                                onClick = { onSpeakerClick(speaker) },
+                                label = {
+                                    val langBadge = speaker.primaryLanguage?.code?.uppercase()?.let { " · $it" }.orEmpty()
+                                    Text("${speaker.displayName}$langBadge")
+                                },
+                            )
+                        }
+                    }
+                }
+            }
             Button(
                 onClick = if (viewModel.liveMode) viewModel::stopLiveMode else onStartLive,
                 modifier = Modifier.fillMaxWidth(),
@@ -207,7 +273,7 @@ private fun ConversationControls(
             }
             if (viewModel.mode == ProcessingMode.CLOUD_PREFERRED && !viewModel.onlineSettings.isComplete) {
                 Text(
-                    "Add a ${activeProvider.label} API key in Settings. Until then, translations use the offline backup.",
+                    "Add a ${activeProvider.label} API key in Settings. Use OpenRouter for silent multi-speaker room audio.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -216,7 +282,11 @@ private fun ConversationControls(
 }
 
 @Composable
-private fun EmptyConversation(liveMode: Boolean, modifier: Modifier = Modifier) {
+private fun EmptyConversation(
+    liveMode: Boolean,
+    roomAudioMode: Boolean,
+    modifier: Modifier = Modifier,
+) {
     Box(modifier.fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
@@ -225,10 +295,15 @@ private fun EmptyConversation(liveMode: Boolean, modifier: Modifier = Modifier) 
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                if (liveMode) {
-                    "Speak naturally. Each translated turn will appear here."
-                } else {
-                    "Start live mode for hands-free turns, or hold the microphone for one translation."
+                when {
+                    liveMode && roomAudioMode ->
+                        "Listening silently to the room. German and English speakers will be detected and translated automatically."
+                    liveMode ->
+                        "Speak naturally. Each translated turn will appear here."
+                    roomAudioMode ->
+                        "Start live conversation for automatic DE ↔ EN multi-speaker translation, or hold the microphone for a single turn."
+                    else ->
+                        "Start live mode for hands-free turns, or hold the microphone for one translation."
                 },
                 style = MaterialTheme.typography.bodyMedium,
             )
@@ -239,27 +314,34 @@ private fun EmptyConversation(liveMode: Boolean, modifier: Modifier = Modifier) 
 @Composable
 private fun ConversationTurn(
     entry: TranslationResult,
+    speakerIndex: Int,
     onSpeak: () -> Unit,
     onCopy: () -> Unit,
+    onRenameSpeaker: (() -> Unit)? = null,
 ) {
     val alignRight = entry.direction.source == Language.ENGLISH
+    val containerColor = when {
+        alignRight -> MaterialTheme.colorScheme.secondaryContainer
+        entry.speakerId != null && speakerIndex % 2 == 1 -> MaterialTheme.colorScheme.tertiaryContainer
+        else -> MaterialTheme.colorScheme.primaryContainer
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (alignRight) Arrangement.End else Arrangement.Start,
     ) {
         Card(
             modifier = Modifier.widthIn(max = 560.dp).fillMaxWidth(0.9f),
-            colors = CardDefaults.cardColors(
-                containerColor = if (alignRight) {
-                    MaterialTheme.colorScheme.secondaryContainer
-                } else {
-                    MaterialTheme.colorScheme.primaryContainer
-                },
-            ),
+            colors = CardDefaults.cardColors(containerColor = containerColor),
         ) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                val headerModifier = if (onRenameSpeaker != null) {
+                    Modifier.clickable(onClick = onRenameSpeaker)
+                } else {
+                    Modifier
+                }
                 Text(
-                    "${entry.speakerName} · ${entry.direction.source.label}",
+                    "${entry.speakerName} · ${entry.direction.source.label} → ${entry.direction.target.label}",
+                    modifier = headerModifier,
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -296,11 +378,39 @@ private fun Composer(
     ) {
         if (viewModel.liveMode) {
             Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(14.dp)) {
-                    Text(viewModel.state.statusText(true), style = MaterialTheme.typography.labelLarge)
-                    if (viewModel.draft.isNotBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(viewModel.draft, style = MaterialTheme.typography.bodyLarge)
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (viewModel.activeLiveCaptureMode == LiveCaptureMode.ROOM_AUDIO) {
+                        val queuedSuffix = if (viewModel.pendingAudioClips > 0) {
+                            " · ${viewModel.pendingAudioClips} processing"
+                        } else {
+                            ""
+                        }
+                        val statusLabel = when {
+                            viewModel.state == ConversationState.Speaking -> "Speaking translation…"
+                            viewModel.roomSpeechDetected -> "Hearing speech…$queuedSuffix"
+                            viewModel.state == ConversationState.Translating -> "Translating room clip…$queuedSuffix"
+                            else -> "Listening silently to room (DE ↔ EN)…$queuedSuffix"
+                        }
+                        Text(statusLabel, style = MaterialTheme.typography.labelLarge)
+                        LinearProgressIndicator(
+                            progress = { viewModel.roomAudioLevel.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        viewModel.lastLiveNotice?.let { notice ->
+                            Text(
+                                notice,
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    } else {
+                        Text(viewModel.state.statusText(true), style = MaterialTheme.typography.labelLarge)
+                        if (viewModel.draft.isNotBlank()) {
+                            Text(viewModel.draft, style = MaterialTheme.typography.bodyLarge)
+                        }
                     }
                 }
             }
@@ -350,6 +460,45 @@ private fun Composer(
     }
 }
 
+@Composable
+private fun RenameSpeakerDialog(
+    speaker: SpeakerProfile,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit,
+) {
+    var name by remember(speaker.id, speaker.displayName) { mutableStateOf(speaker.displayName) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Rename speaker") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (speaker.voiceSummary.isNotBlank()) {
+                    Text(
+                        "Voice cue: ${speaker.voiceSummary}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Speaker name") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(name) },
+                enabled = name.isNotBlank(),
+            ) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun OnlineSettingsDialog(
@@ -394,12 +543,12 @@ private fun OnlineSettingsDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    "Speaker labels",
+                    "Speaker labels (single-turn / text mode)",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    "Names are assigned by the language side of each turn; the app does not biometrically identify voices.",
+                    "In OpenRouter room mode, speakers are tracked as Speaker 1, Speaker 2, … and can be renamed by tapping their chip.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 OutlinedTextField(
@@ -460,7 +609,7 @@ private fun OnlineSettingsDialog(
                         testStatus = null
                     },
                     label = { Text("API base URL") },
-                    placeholder = { Text("https://api.deepseek.com/v1") },
+                    placeholder = { Text("https://openrouter.ai/api/v1") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
@@ -490,6 +639,13 @@ private fun OnlineSettingsDialog(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
+                if (supportsNativeAudioInput(baseUrl, model)) {
+                    Text(
+                        "Native room audio enabled: live conversation sends short spoken WAV clips to this endpoint for automatic DE ↔ EN translation and speaker attribution.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
                 OutlinedButton(
                     onClick = {
                         testingConnection = true
@@ -536,7 +692,7 @@ private fun OnlineSettingsDialog(
                     checked = allowDeviceSpeechService,
                     onCheckedChange = { allowDeviceSpeechService = it },
                     title = "Use phone speech service",
-                    description = "Use this if on-device recognition fails. Audio may be sent to the phone's speech provider.",
+                    description = "Used for Hold to speak and DeepSeek/offline live mode if on-device recognition fails. Audio may be sent to the phone's speech provider.",
                 )
                 OutlinedTextField(
                     value = speechRateText,

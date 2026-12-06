@@ -3,6 +3,7 @@ package net.indexarr.transl
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -130,6 +131,7 @@ class TranslatorViewModelTest {
         assertEquals("", viewModel.draft)
         assertEquals(null, viewModel.result)
         assertTrue(viewModel.history.isEmpty())
+        assertTrue(viewModel.speakers.isEmpty())
         assertFalse(viewModel.showSettings)
     }
 
@@ -202,6 +204,7 @@ class TranslatorViewModelTest {
         viewModel.translateLiveTranscript()
 
         assertTrue(viewModel.liveMode)
+        assertEquals(LiveCaptureMode.SPEECH_RECOGNIZER, viewModel.activeLiveCaptureMode)
         assertEquals("Anna", viewModel.history.single().speakerName)
         assertEquals(Language.ENGLISH, viewModel.direction.source)
         assertEquals(listOf(Language.GERMAN, Language.ENGLISH), recognizer.startedLanguages)
@@ -228,9 +231,9 @@ class TranslatorViewModelTest {
 
         assertEquals(ConversationState.Speaking, viewModel.state)
         assertEquals(1, recognizer.startedLanguages.size)
-        assertEquals("Good morning", synthesizer.spokenText)
+        assertEquals(listOf("Good morning"), synthesizer.spokenTexts)
 
-        synthesizer.finish()
+        synthesizer.finishNext()
 
         assertEquals(ConversationState.Listening, viewModel.state)
         assertEquals(listOf(Language.GERMAN, Language.ENGLISH), recognizer.startedLanguages)
@@ -324,6 +327,223 @@ class TranslatorViewModelTest {
         assertEquals(1, recognizer.startedLanguages.size)
     }
 
+    @Test
+    fun openRouterLiveModeUsesSilentRoomAudioDiarizesMultipleSpeakersAndRenamesRetroactively() = runTest {
+        val capture = FakeRoomAudioCapture()
+        val recognizer = FakeSpeechRecognizer()
+        val audioService = QueueingAudioCloudService(
+            ArrayDeque(
+                listOf(
+                    CloudAudioTranslationResult.Success(
+                        segments = listOf(
+                            AudioTranslationSegment(
+                                speakerId = "speaker_1",
+                                speakerLabel = "Speaker 1",
+                                voiceSummary = "warm female voice, German",
+                                sourceLanguage = Language.GERMAN,
+                                sourceText = "Hallo, komm rein!",
+                                translatedText = "Hello, come in!",
+                            ),
+                            AudioTranslationSegment(
+                                speakerId = "speaker_2",
+                                speakerLabel = "Speaker 2",
+                                voiceSummary = "deep male voice, German",
+                                sourceLanguage = Language.GERMAN,
+                                sourceText = "Danke dir!",
+                                translatedText = "Thank you!",
+                            ),
+                        ),
+                        updatedSpeakers = listOf(
+                            SpeakerProfile("speaker_1", "Speaker 1", "warm female voice, German", Language.GERMAN),
+                            SpeakerProfile("speaker_2", "Speaker 2", "deep male voice, German", Language.GERMAN),
+                        ),
+                    ),
+                    CloudAudioTranslationResult.Success(
+                        segments = listOf(
+                            AudioTranslationSegment(
+                                speakerId = "speaker_1",
+                                speakerLabel = "Speaker 1",
+                                voiceSummary = "warm female voice, German",
+                                sourceLanguage = Language.ENGLISH,
+                                sourceText = "Want some coffee?",
+                                translatedText = "Möchtest du Kaffee?",
+                            ),
+                        ),
+                        updatedSpeakers = listOf(
+                            SpeakerProfile("speaker_1", "Speaker 1", "warm female voice, German", Language.GERMAN),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val viewModel = TranslatorViewModel(
+            localEngine = FixedLocalEngine,
+            cloudService = audioService,
+            speechRecognizer = recognizer,
+            roomAudioCapture = capture,
+            onlineSettingsStore = InMemorySettingsStore(
+                OnlineTranslationSettings(
+                    apiKey = "or-key",
+                    model = TranslationProviderPreset.OPENROUTER.defaultModel,
+                    baseUrl = TranslationProviderPreset.OPENROUTER.baseUrl,
+                ),
+            ),
+        )
+        viewModel.onMicrophonePermissionResult(true)
+
+        val emittedClips = mutableListOf<CapturedAudioClip>()
+        viewModel.startLiveMode(onTranscript = {}, onAudioClip = { emittedClips += it })
+
+        assertTrue(viewModel.liveMode)
+        assertEquals(LiveCaptureMode.ROOM_AUDIO, viewModel.activeLiveCaptureMode)
+        assertTrue(capture.started)
+        assertTrue(recognizer.startedLanguages.isEmpty())
+
+        val clip1 = CapturedAudioClip(WavEncoder.encodePcm16Mono(shortArrayOf(100, -100)), 800, 600)
+        capture.emitClip(clip1)
+        assertEquals(1, emittedClips.size)
+        viewModel.translateLiveAudioClip(clip1)
+
+        assertEquals(2, viewModel.history.size)
+        assertEquals("Speaker 1", viewModel.history[0].speakerName)
+        assertEquals("Speaker 2", viewModel.history[1].speakerName)
+        assertEquals(Language.GERMAN, viewModel.history[0].direction.source)
+        assertEquals(Language.GERMAN, viewModel.history[1].direction.source)
+        assertEquals(2, viewModel.speakers.size)
+
+        // Tap-to-rename Speaker 1 -> Anna updates chips, past turns, and next request context
+        viewModel.renameSpeaker("speaker_1", "Anna")
+        assertEquals("Anna", viewModel.speakers[0].displayName)
+        assertEquals("Anna", viewModel.history[0].speakerName)
+        assertEquals("Speaker 2", viewModel.history[1].speakerName)
+
+        val clip2 = CapturedAudioClip(WavEncoder.encodePcm16Mono(shortArrayOf(200, -200)), 700, 500)
+        capture.emitClip(clip2)
+        viewModel.translateLiveAudioClip(clip2)
+
+        assertEquals("Anna", audioService.lastSeenSpeakers.first().displayName)
+        assertEquals(3, viewModel.history.size)
+        assertEquals("Anna", viewModel.history[2].speakerName)
+        assertEquals(Language.ENGLISH, viewModel.history[2].direction.source)
+        assertEquals(Language.GERMAN, viewModel.history[2].direction.target)
+        assertEquals(ConversationState.Listening, viewModel.state)
+    }
+
+    @Test
+    fun roomAudioAutoSpeakPausesCaptureDuringPlaybackAndResumesAfterAllSegments() = runTest {
+        val capture = FakeRoomAudioCapture()
+        val synthesizer = CompletingSpeechSynthesizer()
+        val audioService = QueueingAudioCloudService(
+            ArrayDeque(
+                listOf(
+                    CloudAudioTranslationResult.Success(
+                        segments = listOf(
+                            AudioTranslationSegment(
+                                speakerId = "speaker_1",
+                                speakerLabel = "Speaker 1",
+                                sourceLanguage = Language.GERMAN,
+                                sourceText = "Guten Tag",
+                                translatedText = "Good day",
+                            ),
+                            AudioTranslationSegment(
+                                speakerId = "speaker_2",
+                                speakerLabel = "Speaker 2",
+                                sourceLanguage = Language.ENGLISH,
+                                sourceText = "Hello",
+                                translatedText = "Hallo",
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val viewModel = TranslatorViewModel(
+            localEngine = FixedLocalEngine,
+            cloudService = audioService,
+            speechSynthesizer = synthesizer,
+            roomAudioCapture = capture,
+            onlineSettingsStore = InMemorySettingsStore(
+                OnlineTranslationSettings(
+                    apiKey = "or-key",
+                    model = TranslationProviderPreset.OPENROUTER.defaultModel,
+                    baseUrl = TranslationProviderPreset.OPENROUTER.baseUrl,
+                    autoSpeak = true,
+                ),
+            ),
+        )
+        viewModel.onMicrophonePermissionResult(true)
+
+        viewModel.startLiveMode(onTranscript = {}, onAudioClip = {})
+        val clip = CapturedAudioClip(WavEncoder.encodePcm16Mono(shortArrayOf(10, 20)), 600, 400)
+        capture.emitClip(clip)
+        viewModel.translateLiveAudioClip(clip)
+
+        assertTrue(capture.paused)
+        assertEquals(ConversationState.Speaking, viewModel.state)
+        assertEquals(listOf("Good day"), synthesizer.spokenTexts)
+
+        synthesizer.finishNext()
+        assertTrue(capture.paused)
+        assertEquals(listOf("Good day", "Hallo"), synthesizer.spokenTexts)
+
+        synthesizer.finishNext()
+        assertFalse(capture.paused)
+        assertEquals(ConversationState.Listening, viewModel.state)
+    }
+
+    @Test
+    fun roomAudioHandlesNoSpeechTransientFailuresAndUnsupportedErrorsCleanly() = runTest {
+        val capture = FakeRoomAudioCapture()
+        val audioService = QueueingAudioCloudService(
+            ArrayDeque(
+                listOf(
+                    CloudAudioTranslationResult.NoSpeech,
+                    CloudAudioTranslationResult.Timeout,
+                    CloudAudioTranslationResult.Unsupported("Model rejected audio"),
+                ),
+            ),
+        )
+        val viewModel = TranslatorViewModel(
+            localEngine = FixedLocalEngine,
+            cloudService = audioService,
+            roomAudioCapture = capture,
+            onlineSettingsStore = InMemorySettingsStore(
+                OnlineTranslationSettings(
+                    apiKey = "or-key",
+                    model = TranslationProviderPreset.OPENROUTER.defaultModel,
+                    baseUrl = TranslationProviderPreset.OPENROUTER.baseUrl,
+                ),
+            ),
+        )
+        viewModel.onMicrophonePermissionResult(true)
+        viewModel.startLiveMode(onTranscript = {}, onAudioClip = {})
+
+        val clip = CapturedAudioClip(WavEncoder.encodePcm16Mono(shortArrayOf(10, 20)), 600, 400)
+
+        // 1. NoSpeech -> ignored, still listening
+        capture.emitClip(clip)
+        viewModel.translateLiveAudioClip(clip)
+        assertTrue(viewModel.liveMode)
+        assertTrue(viewModel.history.isEmpty())
+        assertNull(viewModel.lastLiveNotice)
+        assertEquals(ConversationState.Listening, viewModel.state)
+
+        // 2. Transient timeout -> notice shown, still listening
+        capture.emitClip(clip)
+        viewModel.translateLiveAudioClip(clip)
+        assertTrue(viewModel.liveMode)
+        assertEquals("Online audio translation timed out", viewModel.lastLiveNotice)
+        assertEquals(ConversationState.Listening, viewModel.state)
+
+        // 3. Unsupported model -> stops room capture and surfaces error
+        capture.emitClip(clip)
+        viewModel.translateLiveAudioClip(clip)
+        assertFalse(viewModel.liveMode)
+        assertTrue(capture.stopped)
+        assertEquals(ConversationState.Failure("Model rejected audio"), viewModel.state)
+    }
+
     private object FixedLocalEngine : LocalTranslationEngine {
         override suspend fun translate(text: String, direction: TranslationDirection) = "local: $text"
     }
@@ -341,6 +561,26 @@ class TranslatorViewModelTest {
     private object FailingTestCloudService : CloudTranslationService {
         override suspend fun translate(text: String, direction: TranslationDirection): CloudTranslationResult {
             error("The online service must not be called in offline-only mode")
+        }
+    }
+
+    private class QueueingAudioCloudService(
+        private val responses: ArrayDeque<CloudAudioTranslationResult>,
+    ) : CloudTranslationService {
+        var lastSeenSpeakers: List<SpeakerProfile> = emptyList()
+
+        override fun supportsNativeAudio(): Boolean = true
+
+        override suspend fun translate(text: String, direction: TranslationDirection): CloudTranslationResult =
+            CloudTranslationResult.Success("ok")
+
+        override suspend fun translateAudio(
+            audioWav: ByteArray,
+            knownSpeakers: List<SpeakerProfile>,
+            recentContext: List<TranslationResult>,
+        ): CloudAudioTranslationResult {
+            lastSeenSpeakers = knownSpeakers
+            return responses.removeFirst()
         }
     }
 
@@ -399,17 +639,40 @@ class TranslatorViewModelTest {
             requireNotNull(onError).invoke(SpeechRecognitionError(message, recoverable))
     }
 
+    private class FakeRoomAudioCapture : RoomAudioCapturePort {
+        private var onClipReady: ((CapturedAudioClip) -> Unit)? = null
+        var started = false
+        var paused = false
+        var stopped = false
+
+        override fun start(
+            onClipReady: (CapturedAudioClip) -> Unit,
+            onSpeechActivity: (isSpeaking: Boolean, level: Float) -> Unit,
+            onError: (String) -> Unit,
+        ) {
+            started = true
+            stopped = false
+            paused = false
+            this.onClipReady = onClipReady
+        }
+
+        override fun pause() { paused = true }
+        override fun resume() { paused = false }
+        override fun stop() { stopped = true }
+        fun emitClip(clip: CapturedAudioClip) = requireNotNull(onClipReady).invoke(clip)
+    }
+
     private class CompletingSpeechSynthesizer : SpeechSynthesizer {
-        var spokenText = ""
-        private var onDone: (() -> Unit)? = null
+        val spokenTexts = mutableListOf<String>()
+        private val pendingCallbacks = ArrayDeque<() -> Unit>()
 
         override fun speak(text: String, language: Language, onDone: () -> Unit) {
-            spokenText = text
-            this.onDone = onDone
+            spokenTexts += text
+            pendingCallbacks.addLast(onDone)
         }
 
         override fun setSpeechRate(rate: Float) = Unit
-        override fun stop() = Unit
-        fun finish() = requireNotNull(onDone).invoke()
+        override fun stop() { pendingCallbacks.clear() }
+        fun finishNext() = pendingCallbacks.removeFirst().invoke()
     }
 }

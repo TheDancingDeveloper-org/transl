@@ -1,11 +1,13 @@
 package net.indexarr.transl
 
 import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.SocketTimeoutException
 
 class OpenAiCompatibleTranslationServiceTest {
     @Test
@@ -183,6 +185,194 @@ class OpenAiCompatibleTranslationServiceTest {
             TranslationProviderPreset.matching("https://api.theclawbay.com/v1"),
         )
         assertFalse(OnlineTranslationSettings("", baseUrl = "ftp://example.com").hasValidBaseUrl)
+    }
+
+    @Test
+    fun nativeAudioCapabilityDetectsAudioCapableOpenRouterModelsAndExcludesDeepSeek() {
+        assertTrue(
+            supportsNativeAudioInput(
+                TranslationProviderPreset.OPENROUTER.baseUrl,
+                TranslationProviderPreset.OPENROUTER.defaultModel,
+            ),
+        )
+        assertTrue(supportsNativeAudioInput("https://openrouter.ai/api/v1", "openai/gpt-4o-audio-preview"))
+        assertFalse(supportsNativeAudioInput("https://api.deepseek.com/v1", "deepseek-chat"))
+        assertFalse(supportsNativeAudioInput("https://api.deepseek.com/v1", "google/gemini-3.1-flash-lite"))
+        assertFalse(supportsNativeAudioInput("https://openrouter.ai/api/v1", "deepseek/deepseek-v4-flash"))
+        assertFalse(supportsNativeAudioInput("https://openrouter.ai/api/v1", "tencent/hy-mt2-30b-a3b"))
+    }
+
+    @Test
+    fun translateAudioSendsOpenRouterInputAudioPayloadAndParsesMultiSpeakerSegments() = runTest {
+        val wav = WavEncoder.encodePcm16Mono(shortArrayOf(100, -100, 200, -200))
+        val innerJson = JSONObject().put(
+            "segments",
+            org.json.JSONArray()
+                .put(
+                    JSONObject()
+                        .put("speaker_id", "speaker_1")
+                        .put("speaker_label", "Speaker 1")
+                        .put("voice_summary", "warm mid-pitch female voice, German")
+                        .put("source_language", "de")
+                        .put("source_text", "Wollen wir gleich essen?")
+                        .put("translated_text", "Shall we eat soon?"),
+                )
+                .put(
+                    JSONObject()
+                        .put("speaker_id", "speaker_2")
+                        .put("speaker_label", "Speaker 2")
+                        .put("voice_summary", "deep male voice, German")
+                        .put("source_language", "de-DE")
+                        .put("source_text", "Ja, ich habe schon Hunger.")
+                        .put("translated_text", "Yes, I'm already hungry."),
+                )
+                .put(
+                    JSONObject()
+                        .put("speaker_id", "speaker_3")
+                        .put("speaker_label", "Speaker 3")
+                        .put("voice_summary", "bright English voice")
+                        .put("source_language", "en")
+                        .put("source_text", "Sounds great to me!")
+                        .put("translated_text", "Klingt super für mich!"),
+                ),
+        ).toString()
+        val apiResponse = JSONObject()
+            .put("choices", org.json.JSONArray().put(JSONObject().put("message", JSONObject().put("content", innerJson))))
+            .toString()
+
+        val transport = RecordingTransport(HttpResponse(200, apiResponse))
+        val service = OpenAiCompatibleTranslationService(
+            settingsStore = FixedSettingsStore(
+                OnlineTranslationSettings(
+                    apiKey = "or-key",
+                    model = TranslationProviderPreset.OPENROUTER.defaultModel,
+                    baseUrl = TranslationProviderPreset.OPENROUTER.baseUrl,
+                ),
+            ),
+            transport = transport,
+        )
+
+        val knownSpeakers = listOf(
+            SpeakerProfile(
+                id = "speaker_1",
+                displayName = "Anna",
+                voiceSummary = "warm female voice",
+                primaryLanguage = Language.GERMAN,
+            ),
+        )
+        val recent = listOf(
+            TranslationResult(
+                sourceText = "Hallo zusammen",
+                translatedText = "Hello everyone",
+                direction = TranslationDirection(Language.GERMAN, Language.ENGLISH),
+                origin = TranslationOrigin.ONLINE,
+                speakerName = "Anna",
+                speakerId = "speaker_1",
+            ),
+        )
+
+        assertTrue(service.supportsNativeAudio())
+        val result = service.translateAudio(wav, knownSpeakers, recent)
+
+        assertEquals("https://openrouter.ai/api/v1/chat/completions", transport.url)
+        assertEquals("Transl", transport.headers["X-Title"])
+
+        // Verify request payload shape
+        val sentJson = JSONObject(transport.body)
+        assertEquals("google/gemini-3.1-flash-lite", sentJson.getString("model"))
+        val userContent = sentJson.getJSONArray("messages").getJSONObject(1).getJSONArray("content")
+        assertEquals("text", userContent.getJSONObject(0).getString("type"))
+        assertTrue(userContent.getJSONObject(0).getString("text").contains("name=\"Anna\""))
+        assertTrue(userContent.getJSONObject(0).getString("text").contains("Hallo zusammen"))
+        val audioPart = userContent.getJSONObject(1)
+        assertEquals("input_audio", audioPart.getString("type"))
+        assertEquals("wav", audioPart.getJSONObject("input_audio").getString("format"))
+        assertEquals(WavEncoder.encodeBase64(wav), audioPart.getJSONObject("input_audio").getString("data"))
+
+        // Verify parsed multi-speaker result preserves renamed speaker_1 ("Anna")
+        val success = result as CloudAudioTranslationResult.Success
+        assertEquals(3, success.segments.size)
+        assertEquals("Anna", success.segments[0].speakerLabel)
+        assertEquals("speaker_1", success.segments[0].speakerId)
+        assertEquals(Language.GERMAN, success.segments[0].sourceLanguage)
+        assertEquals(Language.ENGLISH, success.segments[0].targetLanguage)
+
+        assertEquals("Speaker 2", success.segments[1].speakerLabel)
+        assertEquals(Language.GERMAN, success.segments[1].sourceLanguage)
+
+        assertEquals("Speaker 3", success.segments[2].speakerLabel)
+        assertEquals(Language.ENGLISH, success.segments[2].sourceLanguage)
+        assertEquals(Language.GERMAN, success.segments[2].targetLanguage)
+        assertEquals(3, success.updatedSpeakers.size)
+        assertEquals("warm mid-pitch female voice, German", success.updatedSpeakers[0].voiceSummary)
+    }
+
+    @Test
+    fun parseAudioTranslationHandlesMarkdownFencesNullFieldsAndNoSpeech() {
+        val service = OpenAiCompatibleTranslationService(
+            settingsStore = FixedSettingsStore(
+                OnlineTranslationSettings(
+                    apiKey = "or-key",
+                    model = TranslationProviderPreset.OPENROUTER.defaultModel,
+                    baseUrl = TranslationProviderPreset.OPENROUTER.baseUrl,
+                ),
+            ),
+        )
+
+        val fenced = """
+            ```json
+            {"segments":[{"speaker_id":"speaker_2","speaker_label":null,"voice_summary":null,"source_language":"en","source_text":"Hi there","translated_text":"Hallo"}]}
+            ```
+        """.trimIndent()
+        val parsed = service.parseAudioTranslationContent(fenced, emptyList()) as CloudAudioTranslationResult.Success
+        assertEquals(1, parsed.segments.size)
+        assertEquals("Speaker 2", parsed.segments[0].speakerLabel)
+        assertEquals("", parsed.segments[0].voiceSummary)
+
+        val empty = service.parseAudioTranslationContent("""{"segments":[]}""", emptyList())
+        assertEquals(CloudAudioTranslationResult.NoSpeech, empty)
+    }
+
+    @Test
+    fun translateAudioReturnsUnsupportedOnDeepSeekOrUnsupportedHttpErrorAndMapsTimeout() = runTest {
+        val wav = WavEncoder.encodePcm16Mono(shortArrayOf(10, 20))
+
+        val deepSeekService = OpenAiCompatibleTranslationService(
+            settingsStore = FixedSettingsStore(OnlineTranslationSettings("ds-key")),
+            transport = RecordingTransport(HttpResponse(200, "{}")),
+        )
+        assertFalse(deepSeekService.supportsNativeAudio())
+        assertTrue(deepSeekService.translateAudio(wav, emptyList(), emptyList()) is CloudAudioTranslationResult.Unsupported)
+
+        val rejectedAudio = OpenAiCompatibleTranslationService(
+            settingsStore = FixedSettingsStore(
+                OnlineTranslationSettings(
+                    apiKey = "or-key",
+                    model = TranslationProviderPreset.OPENROUTER.defaultModel,
+                    baseUrl = TranslationProviderPreset.OPENROUTER.baseUrl,
+                ),
+            ),
+            transport = RecordingTransport(
+                HttpResponse(400, """{"error":{"message":"input_audio modality is unsupported"}}"""),
+            ),
+        )
+        assertTrue(rejectedAudio.translateAudio(wav, emptyList(), emptyList()) is CloudAudioTranslationResult.Unsupported)
+
+        val timeoutService = OpenAiCompatibleTranslationService(
+            settingsStore = FixedSettingsStore(
+                OnlineTranslationSettings(
+                    apiKey = "or-key",
+                    model = TranslationProviderPreset.OPENROUTER.defaultModel,
+                    baseUrl = TranslationProviderPreset.OPENROUTER.baseUrl,
+                ),
+            ),
+            transport = object : HttpTransport {
+                override suspend fun post(url: String, headers: Map<String, String>, body: String): HttpResponse {
+                    throw SocketTimeoutException("read timed out")
+                }
+            },
+        )
+        assertEquals(CloudAudioTranslationResult.Timeout, timeoutService.translateAudio(wav, emptyList(), emptyList()))
     }
 
     private class FixedSettingsStore(private val settings: OnlineTranslationSettings) : OnlineTranslationSettingsStore {
