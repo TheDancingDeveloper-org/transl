@@ -260,8 +260,11 @@ class UrlConnectionHttpTransport(
                 val stream = if (connection.responseCode in 200..299) connection.inputStream else connection.errorStream
                 val responseBody = stream?.bufferedReader()?.use(BufferedReader::readText).orEmpty()
                 HttpResponse(connection.responseCode, responseBody)
-            } finally {
+            } catch (ex: Exception) {
+                // Only tear down the socket on failure; closing the response stream on success lets
+                // Android's HTTP/1.1 keep-alive pool reuse the warm TLS connection for the next clip.
                 connection.disconnect()
+                throw ex
             }
         }
 }
@@ -321,6 +324,7 @@ class OpenAiCompatibleTranslationService(
             audioWav = audioWav,
             knownSpeakers = knownSpeakers,
             recentContext = recentContext,
+            disableOpenRouterReasoning = normalizedBase.contains("openrouter.ai", ignoreCase = true),
         )
         val headers = requestHeaders(normalizedBase, effective.apiKey)
         return try {
@@ -354,7 +358,12 @@ class OpenAiCompatibleTranslationService(
         }
 
         val normalizedBase = settings.normalizedBaseUrl
-        val body = buildTextRequestBody(settings.model.trim(), text, direction)
+        val body = buildTextRequestBody(
+            model = settings.model.trim(),
+            text = text,
+            direction = direction,
+            disableOpenRouterReasoning = normalizedBase.contains("openrouter.ai", ignoreCase = true),
+        )
         val headers = requestHeaders(normalizedBase, settings.apiKey)
         return try {
             val response = transport.post(
@@ -437,24 +446,23 @@ class OpenAiCompatibleTranslationService(
     """.trimIndent()
 
     private fun audioSystemPrompt() = """
-        You are a live German ↔ English room conversation transcriber, diarizer, and translator.
-        Listen carefully to the attached short rolling WAV clip (typically 2-6 seconds) from a shared room microphone.
-        The clip may contain silence/music/noise only, one speaker, or multiple speakers speaking German (de) and/or English (en) in any order (including multiple German speakers in a row or mixed DE/EN).
-        For each intelligible spoken utterance in chronological order:
-        1. Detect whether the utterance is German ("de") or English ("en").
-        2. Transcribe the spoken words faithfully in "source_text" in the original language. If there is a tiny boundary overlap with the very end of the previous recent turn, omit the already-translated repeated words.
-        3. Translate naturally and idiomatically into the other language ("en" if "de", "de" if "en") in "translated_text". Preserve meaning, names, idioms, tone, and uncertainty. Never answer questions or add commentary.
-        4. Diarize the speaker:
-           - Reuse an existing "speaker_id" from the known speakers list when the voice characteristics match.
-           - Otherwise create the next sequential ID ("speaker_1", "speaker_2", ...) and label ("Speaker 1", "Speaker 2", ...).
-           - Include a concise 3-8 word "voice_summary" (e.g. "warm mid-pitch female voice, German") to help recognize the same voice in future clips.
-        If the clip contains only room noise, music, coughs, sighs, or unintelligible audio, return {"segments":[]}.
-        Respond with ONLY a single valid JSON object (no markdown fences, no extra text) using this exact schema:
-        {"segments":[{"speaker_id":"speaker_1","speaker_label":"Speaker 1","voice_summary":"brief voice cue","source_language":"de","source_text":"...","translated_text":"..."}]}
+        Live German ↔ English room transcriber, diarizer, and translator.
+        Input: a short rolling WAV clip (1-4s). It may have 0, 1, or multiple speakers in German ("de") or English ("en").
+        For each intelligible utterance in chronological order:
+        - Detect "source_language" ("de" or "en"), transcribe faithfully in "source_text", translate idiomatically into the other language in "translated_text".
+        - Skip already-translated overlap words from the end of the last recent turn. Never answer questions or add commentary.
+        - Reuse a known "speaker_id" if the voice matches; otherwise create "speaker_1", "speaker_2", ... with "speaker_label" ("Speaker N") and a 3-6 word "voice_summary" (omit or leave empty for already-known speakers).
+        If only silence, music, or noise, return {"segments":[]}.
+        Return ONLY compact JSON: {"segments":[{"speaker_id":"speaker_1","speaker_label":"Speaker 1","voice_summary":"","source_language":"de","source_text":"...","translated_text":"..."}]}
     """.trimIndent()
 
-    private fun buildTextRequestBody(model: String, text: String, direction: TranslationDirection): String =
-        JSONObject()
+    private fun buildTextRequestBody(
+        model: String,
+        text: String,
+        direction: TranslationDirection,
+        disableOpenRouterReasoning: Boolean = false,
+    ): String {
+        val root = JSONObject()
             .put("model", model)
             .put("temperature", 0.2)
             .put(
@@ -463,36 +471,36 @@ class OpenAiCompatibleTranslationService(
                     .put(JSONObject().put("role", "system").put("content", systemPrompt(direction)))
                     .put(JSONObject().put("role", "user").put("content", text)),
             )
-            .toString()
+        if (disableOpenRouterReasoning) {
+            root.put("reasoning", JSONObject().put("enabled", false))
+        }
+        return root.toString()
+    }
 
     internal fun buildAudioRequestBody(
         model: String,
         audioWav: ByteArray,
         knownSpeakers: List<SpeakerProfile>,
         recentContext: List<TranslationResult>,
+        disableOpenRouterReasoning: Boolean = false,
     ): String {
         val contextPrompt = buildString {
             if (knownSpeakers.isNotEmpty()) {
-                appendLine("Known speakers in this room:")
+                appendLine("Known speakers:")
                 for (speaker in knownSpeakers) {
                     val voicePart = speaker.voiceSummary.takeIf { it.isNotBlank() }?.let { " | voice=\"$it\"" }.orEmpty()
                     val langPart = speaker.primaryLanguage?.let { " | lang=${it.code}" }.orEmpty()
                     appendLine("- ${speaker.id} | name=\"${speaker.displayName}\"$voicePart$langPart")
                 }
-                appendLine()
             }
             if (recentContext.isNotEmpty()) {
-                appendLine("Recent conversation turns (for pronoun/topic continuity):")
+                appendLine("Recent turns:")
                 for (turn in recentContext.takeLast(MAX_CONTEXT_TURNS)) {
                     val speakerTag = turn.speakerId?.let { "$it (${turn.speakerName})" } ?: turn.speakerName
-                    appendLine(
-                        "- [$speakerTag, ${turn.direction.source.code}->${turn.direction.target.code}] " +
-                            "\"${turn.sourceText}\" => \"${turn.translatedText}\"",
-                    )
+                    appendLine("- [$speakerTag] \"${turn.sourceText}\" => \"${turn.translatedText}\"")
                 }
-                appendLine()
             }
-            append("Transcribe, diarize, and translate the attached WAV audio clip into JSON.")
+            append("Transcribe, diarize, and translate this WAV clip to JSON.")
         }
 
         val userParts = JSONArray()
@@ -508,7 +516,7 @@ class OpenAiCompatibleTranslationService(
                     ),
             )
 
-        return JSONObject()
+        val root = JSONObject()
             .put("model", model)
             .put("temperature", 0.1)
             .put(
@@ -517,7 +525,10 @@ class OpenAiCompatibleTranslationService(
                     .put(JSONObject().put("role", "system").put("content", audioSystemPrompt()))
                     .put(JSONObject().put("role", "user").put("content", userParts)),
             )
-            .toString()
+        if (disableOpenRouterReasoning) {
+            root.put("reasoning", JSONObject().put("enabled", false))
+        }
+        return root.toString()
     }
 
     internal fun parseAudioTranslationContent(

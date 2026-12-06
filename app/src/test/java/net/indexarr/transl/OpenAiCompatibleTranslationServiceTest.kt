@@ -26,6 +26,7 @@ class OpenAiCompatibleTranslationServiceTest {
         assertEquals("https://api.deepseek.com/v1/chat/completions", transport.url)
         assertEquals("Bearer ds-key", transport.headers["Authorization"])
         assertNull(transport.headers["X-Title"])
+        assertFalse(JSONObject(transport.body).has("reasoning"))
         assertTrue(transport.body.contains("\"model\":\"deepseek-chat\""))
         assertTrue(transport.body.contains("\"content\":\"Guten Morgen\""))
         assertTrue(transport.body.contains("Translate the user's German text"))
@@ -280,6 +281,7 @@ class OpenAiCompatibleTranslationServiceTest {
         // Verify request payload shape
         val sentJson = JSONObject(transport.body)
         assertEquals("google/gemini-3.1-flash-lite", sentJson.getString("model"))
+        assertFalse(sentJson.getJSONObject("reasoning").getBoolean("enabled"))
         val userContent = sentJson.getJSONArray("messages").getJSONObject(1).getJSONArray("content")
         assertEquals("text", userContent.getJSONObject(0).getString("type"))
         assertTrue(userContent.getJSONObject(0).getString("text").contains("name=\"Anna\""))

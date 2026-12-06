@@ -199,13 +199,13 @@ class FastLiveSegmenter:
         speech_mult: float = 2.2,
         continue_mult: float = 1.45,
         onset_ms: int = 80,
-        min_clip_speech_ms: int = 280,
-        end_silence_ms: int = 520,
-        trailing_keep_ms: int = 180,
-        soft_max_ms: int = 3500,
-        soft_split_silence_ms: int = 160,
-        max_clip_ms: int = 6500,
-        overlap_keep_ms: int = 240,
+        min_clip_speech_ms: int = 260,
+        end_silence_ms: int = 360,
+        trailing_keep_ms: int = 140,
+        soft_max_ms: int = 2200,
+        soft_split_silence_ms: int = 120,
+        max_clip_ms: int = 4000,
+        overlap_keep_ms: int = 200,
         window_frames: int = 100,
     ) -> None:
         self.min_nf = min_noise_floor_rms
@@ -374,12 +374,31 @@ def ensure_audio(cache_dir: Path, url: str, video_id: str) -> tuple[Path, Path |
     return wav_path, sub_path if sub_path.exists() else None
 
 
-def load_pcm16(wav_path: Path, seconds: int) -> tuple[int, ...]:
+def load_pcm16(wav_path: Path, seconds: int, start_seconds: int = 0) -> tuple[int, ...]:
     with wave.open(str(wav_path), "rb") as w:
         assert w.getframerate() == SAMPLE_RATE and w.getnchannels() == 1
-        n = min(w.getnframes(), seconds * SAMPLE_RATE)
+        start_frame = min(w.getnframes(), start_seconds * SAMPLE_RATE)
+        w.setpos(start_frame)
+        n = min(w.getnframes() - start_frame, seconds * SAMPLE_RATE)
         raw = w.readframes(n)
     return struct.unpack(f"<{n}h", raw)
+
+
+def load_word_timings(sub_path: Path | None, start_s: float, end_s: float) -> list[tuple[float, str]]:
+    if not sub_path or not sub_path.exists():
+        return []
+    data = json.loads(sub_path.read_text(encoding="utf-8"))
+    words: list[tuple[float, str]] = []
+    for ev in data.get("events", []):
+        base_ms = ev.get("tStartMs", 0)
+        for seg in ev.get("segs") or []:
+            w = seg.get("utf8", "").strip()
+            if not w or w.startswith("["):
+                continue
+            t_s = (base_ms + seg.get("tOffsetMs", 0)) / 1000.0
+            if start_s <= t_s <= end_s:
+                words.append((t_s - start_s, w))
+    return words
 
 
 def simulate_room(samples: tuple[int, ...], gain: float, noise_amp: float, seed: int = 42) -> list[list[int]]:
@@ -501,20 +520,22 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Benchmark Transl live room VAD & OpenRouter audio pipeline")
     parser.add_argument("--url", default=DEFAULT_URL)
     parser.add_argument("--video-id", default=DEFAULT_VIDEO_ID)
+    parser.add_argument("--start", type=int, default=0, help="Start offset in seconds")
     parser.add_argument("--seconds", type=int, default=90, help="Seconds of video to benchmark")
     parser.add_argument("--cache-dir", type=Path, default=Path(".bench-cache"))
     parser.add_argument("--live", action="store_true", help="Send segmented clips to live OpenRouter endpoint")
     parser.add_argument("--base-url", default="https://openrouter.ai/api/v1")
     parser.add_argument("--model", default="google/gemini-3.1-flash-lite")
     parser.add_argument("--api-key", default=os.environ.get("OPENROUTER_API_KEY", ""))
-    parser.add_argument("--gain", type=float, default=0.10, help="Simulated mic gain for --live mode")
-    parser.add_argument("--noise", type=float, default=120.0, help="Simulated room noise amplitude for --live mode")
+    parser.add_argument("--gain", type=float, default=0.18, help="Simulated mic gain for --live / subtitle lag")
+    parser.add_argument("--noise", type=float, default=120.0, help="Simulated room noise amplitude")
     args = parser.parse_args()
 
     wav_path, sub_path = ensure_audio(args.cache_dir, args.url, args.video_id)
-    samples = load_pcm16(wav_path, args.seconds)
-    captions = load_captions(sub_path, args.seconds)
-    print(f"Loaded {len(samples)/SAMPLE_RATE:.1f}s from {wav_path} ({len(captions)} German caption events)")
+    samples = load_pcm16(wav_path, args.seconds, start_seconds=args.start)
+    captions = load_captions(sub_path, args.start + args.seconds)
+    words = load_word_timings(sub_path, args.start, args.start + args.seconds)
+    print(f"Loaded {len(samples)/SAMPLE_RATE:.1f}s (from t={args.start}s) of {wav_path} ({len(words)} timestamped words)")
 
     profiles = [
         ("Direct studio audio (0 dB)", 1.00, 0.0),
@@ -542,9 +563,44 @@ def main() -> int:
     print("\n=== False-Trigger Test (30s no-speech ambient noise) ===")
     for label, noise in [("Quiet room (60 RMS)", 100.0), ("Office AC (250 RMS)", 430.0), ("Café hum (900 RMS)", 1550.0)]:
         frames = simulate_room(silence_samples, gain=0.0, noise_amp=noise)
-        for impl_name, seg in [("v0.4.0", LegacyV040Segmenter()), ("FastLive", FastLiveSegmenter())]:
+        for impl_name, seg in [("v0.4.0", LegacyV040Segmenter()), ("v0.4.2", FastLiveSegmenter())]:
             clips, flashes, end_nf = run_segmenter(seg, frames)
             print(f"  {label:24s} | {impl_name:8s} -> false_clips={len(clips)} (flashes={flashes}, end_nf={end_nf:.0f})")
+
+    if words:
+        print(f"\n=== Subtitle Word-Timing Delay Comparison (gain={args.gain}, noise={args.noise}, {len(words)} words) ===")
+        frames = simulate_room(samples, gain=args.gain, noise_amp=args.noise)
+        configs = [
+            ("v0.4.1 (serial, soft=3.5s, max=6.5s)", FastLiveSegmenter(min_clip_speech_ms=280, end_silence_ms=520, trailing_keep_ms=180, soft_max_ms=3500, soft_split_silence_ms=160, max_clip_ms=6500, overlap_keep_ms=240), True, 1.8),
+            ("v0.4.2 (pipelined, soft=2.2s, max=4.0s)", FastLiveSegmenter(), False, 0.75),
+        ]
+        for label, seg, is_serial, net_base in configs:
+            clips, _, _ = run_segmenter(seg, frames)
+            vad_lags, e2e_lags = [], []
+            uncovered = 0
+            free_at = 0.0
+            clip_done = []
+            for c in clips:
+                net_s = net_base + 0.14 * (c.duration_ms / 1000.0)
+                start_req = max(c.emit_time_s, free_at) if is_serial else c.emit_time_s
+                done_at = start_req + net_s
+                if is_serial:
+                    free_at = done_at
+                clip_done.append((c, done_at))
+            for wt, _ in words:
+                hit = next(((c, d) for c, d in clip_done if c.start_time_s - 0.15 <= wt <= c.emit_time_s), None)
+                if hit:
+                    vad_lags.append(hit[0].emit_time_s - wt)
+                    e2e_lags.append(hit[1] - wt)
+                else:
+                    uncovered += 1
+            vad_lags.sort()
+            e2e_lags.sort()
+            print(
+                f"  {label:42s} | clips={len(clips):2d} | missed={uncovered:2d}/{len(words)} | "
+                f"VAD p50={vad_lags[len(vad_lags)//2]:.2f}s p90={vad_lags[int(len(vad_lags)*0.9)]:.2f}s | "
+                f"E2E p50={e2e_lags[len(e2e_lags)//2]:.2f}s p90={e2e_lags[int(len(e2e_lags)*0.9)]:.2f}s"
+            )
 
     if args.live:
         if not args.api_key:

@@ -391,6 +391,9 @@ private fun Composer(
                                 append(" · ${viewModel.roomClipsSent} clip")
                                 if (viewModel.roomClipsSent != 1) append("s")
                             }
+                            viewModel.lastClipLatencyMs?.let { ms ->
+                                append(" · ${ms}ms")
+                            }
                         }
                         val statusLabel = when {
                             viewModel.state == ConversationState.Speaking -> "Speaking translation…$metricsSuffix"

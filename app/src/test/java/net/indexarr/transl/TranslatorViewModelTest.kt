@@ -1,5 +1,8 @@
 package net.indexarr.transl
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -542,6 +545,95 @@ class TranslatorViewModelTest {
         assertFalse(viewModel.liveMode)
         assertTrue(capture.stopped)
         assertEquals(ConversationState.Failure("Model rejected audio"), viewModel.state)
+    }
+
+    @Test
+    fun pipelinedRoomAudioRequestsRunConcurrentlyAndCommitInStrictOrder() = runTest {
+        val capture = FakeRoomAudioCapture()
+        val firstGate = CompletableDeferred<CloudAudioTranslationResult>()
+        val secondGate = CompletableDeferred<CloudAudioTranslationResult>()
+        val gates = ArrayDeque(listOf(firstGate, secondGate))
+        var startedCount = 0
+
+        val concurrentService = object : CloudTranslationService {
+            override fun supportsNativeAudio(): Boolean = true
+            override suspend fun translate(text: String, direction: TranslationDirection) =
+                CloudTranslationResult.Success("ok")
+            override suspend fun translateAudio(
+                audioWav: ByteArray,
+                knownSpeakers: List<SpeakerProfile>,
+                recentContext: List<TranslationResult>,
+            ): CloudAudioTranslationResult {
+                startedCount += 1
+                return gates.removeFirst().await()
+            }
+        }
+
+        val viewModel = TranslatorViewModel(
+            localEngine = FixedLocalEngine,
+            cloudService = concurrentService,
+            roomAudioCapture = capture,
+            onlineSettingsStore = InMemorySettingsStore(
+                OnlineTranslationSettings(
+                    apiKey = "or-key",
+                    model = TranslationProviderPreset.OPENROUTER.defaultModel,
+                    baseUrl = TranslationProviderPreset.OPENROUTER.baseUrl,
+                ),
+            ),
+        )
+        viewModel.onMicrophonePermissionResult(true)
+        viewModel.startLiveMode(onTranscript = {}, onAudioClip = {})
+
+        val clip1 = CapturedAudioClip(WavEncoder.encodePcm16Mono(shortArrayOf(10, 20)), 1_500, 1_200)
+        val clip2 = CapturedAudioClip(WavEncoder.encodePcm16Mono(shortArrayOf(30, 40)), 1_500, 1_200)
+        capture.emitClip(clip1)
+        capture.emitClip(clip2)
+
+        val job1 = launch { viewModel.translateLiveAudioClip(clip1) }
+        val job2 = launch { viewModel.translateLiveAudioClip(clip2) }
+        advanceUntilIdle()
+
+        // Both HTTP requests must be in flight simultaneously (no serial mutex head-of-line stall)
+        assertEquals(2, startedCount)
+        assertEquals(2, viewModel.pendingAudioClips)
+
+        // Complete Clip 2 BEFORE Clip 1 -> Clip 2 must wait in reorder buffer until Clip 1 arrives
+        secondGate.complete(
+            CloudAudioTranslationResult.Success(
+                listOf(
+                    AudioTranslationSegment(
+                        speakerId = "speaker_1",
+                        speakerLabel = "Speaker 1",
+                        sourceLanguage = Language.GERMAN,
+                        sourceText = "Zweiter Satz",
+                        translatedText = "Second sentence",
+                    ),
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue("Second clip must not commit ahead of first clip", viewModel.history.isEmpty())
+
+        // Now complete Clip 1 -> both commit in strict order [First, Second]
+        firstGate.complete(
+            CloudAudioTranslationResult.Success(
+                listOf(
+                    AudioTranslationSegment(
+                        speakerId = "speaker_1",
+                        speakerLabel = "Speaker 1",
+                        sourceLanguage = Language.GERMAN,
+                        sourceText = "Erster Satz",
+                        translatedText = "First sentence",
+                    ),
+                ),
+            ),
+        )
+        job1.join()
+        job2.join()
+
+        assertEquals(listOf("First sentence", "Second sentence"), viewModel.history.map { it.translatedText })
+        assertEquals(0, viewModel.pendingAudioClips)
+        assertEquals(ConversationState.Listening, viewModel.state)
     }
 
     private object FixedLocalEngine : LocalTranslationEngine {
