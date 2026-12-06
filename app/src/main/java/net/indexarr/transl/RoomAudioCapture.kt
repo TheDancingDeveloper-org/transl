@@ -154,7 +154,7 @@ class AdaptiveSpeechSegmenter(
         val maxClipDurationMs: Long = 15_000L,
         val initialNoiseFloorRms: Double = 220.0,
         val minNoiseFloorRms: Double = 100.0,
-        val maxNoiseFloorRms: Double = 2_400.0,
+        val maxNoiseFloorRms: Double = 1_200.0,
         val minSpeechRms: Double = 450.0,
         val minContinueRms: Double = 300.0,
         val speechThresholdMultiplier: Double = 2.5,
@@ -190,6 +190,11 @@ class AdaptiveSpeechSegmenter(
         if (!inSpeech) {
             val startThreshold = max(config.minSpeechRms, noiseFloorRms * config.speechThresholdMultiplier)
             if (rms >= startThreshold) {
+                // If the energy is still within plausible ambient-noise bounds, let the floor track
+                // upward gently so a noisy room (fan/café hum) calibrates without false triggers.
+                if (rms <= config.maxNoiseFloorRms) {
+                    updateNoiseFloor(rms, config.noiseFloorAlpha)
+                }
                 onsetFrames.add(timed)
                 onsetDurationMs += durationMs
                 if (onsetDurationMs >= config.minSpeechOnsetMs) {
@@ -232,6 +237,9 @@ class AdaptiveSpeechSegmenter(
         if (rms >= continueThreshold) {
             activeSpeechMs += durationMs
             trailingSilenceMs = 0L
+            if (rms <= config.maxNoiseFloorRms) {
+                updateNoiseFloor(rms, config.noiseFloorAlpha * 0.25)
+            }
         } else {
             trailingSilenceMs += durationMs
             if (trailingSilenceMs >= 200L) {
