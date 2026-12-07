@@ -8,3 +8,5 @@ secrets.properties
 .bench-cache/
 __pycache__/
 *.pyc
+app/libs/*.aar
+app/src/main/assets/*.onnx

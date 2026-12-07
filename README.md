@@ -3,10 +3,14 @@
 An Android-only German ↔ English translator designed for long-running, multi-speaker room and two-person conversations.
 
 ```text
-Live room mode (OpenRouter + Gemini native audio):
+Fast local room mode (Architecture 2 — recommended, works with OpenRouter, DeepSeek, Custom & Offline):
+  silent AudioRecord (MIC + AGC) → Silero VAD v5 → 3D-Speaker CAM++ neural embeddings + Parakeet-TDT-0.6B-v3-int8 DE/EN ASR (on-device)
+    → instant transcript + speaker badge (~300–450 ms) → fast text translation (OpenRouter / DeepSeek / Custom / ML Kit)
+
+Fallback room audio mode (OpenRouter native audio, before Parakeet download):
   silent AudioRecord → adaptive VAD + WAV clip → OpenRouter (google/gemini-3.1-flash-lite) → diarized DE ↔ EN turns + optional TTS
 
-Single-turn / DeepSeek / offline mode:
+Single-turn / hold-to-speak mode:
   microphone → Android speech recognizer (API 33+ locale matching & download) → translation service / ML Kit backup → text + device TTS
 ```
 
@@ -15,10 +19,13 @@ The application has no bundled API key and must never contain one. Online transl
 ## What it does today
 
 - Kotlin + Jetpack Compose Android app (Android 8 / API 26 or newer).
-- **Live multi-speaker room mode (OpenRouter native audio):** silent `AudioRecord` capture (zero system beeps) + adaptive Voice Activity Detection (VAD) + 16 kHz mono WAV encoding sent to OpenRouter (`google/gemini-3.1-flash-lite` by default).
-  - Automatically detects German vs English per utterance (no manual DE/EN flipping; handles multiple German speakers in a row or mixed DE/EN).
-  - Multi-speaker diarization/attribution (`Speaker 1`, `Speaker 2`, …) with concise voice cues carried across clips and **tap-to-rename speaker chips** in the UI.
-- **Turn-based live & push-to-talk mode (DeepSeek / offline):** Android `SpeechRecognizer` with Android 13+ `checkRecognitionSupport` / `triggerModelDownload`, regional locale matching (`en-GB`, `de_DE`, etc.), and partial-transcript rescue so spoken words aren't discarded on transient errors.
+- **Fast on-device room front-end (`sherpa-onnx`, Architecture 2):**
+  - **Silero VAD v5** (bundled in APK): rejects music, applause, and room noise while detecting clean speech boundaries silently via `AudioRecord` (zero system beeps).
+  - **3D-Speaker CAM++ neural speaker embeddings** (bundled in APK) + online cosine-similarity clustering: tracks multiple speakers (`Speaker 1`, `Speaker 2`, …) locally on-device with short-clip protection and **tap-to-rename speaker chips**.
+  - **Parakeet-TDT-0.6B-v3-int8 multilingual DE/EN ASR** (~464 MB one-tap in-app download): transcribes German and English on-device in ~300–450 ms, showing the source transcript immediately while fast text-only translation (~0.8–1.1 s, ~10× cheaper than audio-LLM REST) fills in the translation. Works across **OpenRouter**, **DeepSeek**, **Custom**, and **Offline only**.
+  - **Overlap deduplication & live growing bubbles:** trims repeated words across chunk boundaries and coalesces same-speaker continuations into clean bubbles.
+- **Fallback live room audio mode (OpenRouter native audio):** before downloading the local Parakeet model, OpenRouter users still get automatic DE ↔ EN multi-speaker room audio via `google/gemini-3.1-flash-lite`.
+- **Single-turn / push-to-talk mode:** Android `SpeechRecognizer` with Android 13+ `checkRecognitionSupport` / `triggerModelDownload`, regional locale matching, and partial-transcript rescue.
 - A scrollable conversation timeline with source and translated text grouped into attributed speaker turns (up to 100 session-only turns).
 - Optional **Auto voice** mode that speaks each translation and pauses microphone capture until playback finishes.
 - Direction switch, editable transcript, online-first or offline-only routing, and result replay/copy.

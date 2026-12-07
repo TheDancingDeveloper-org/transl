@@ -377,6 +377,97 @@ class OpenAiCompatibleTranslationServiceTest {
         assertEquals(CloudAudioTranslationResult.Timeout, timeoutService.translateAudio(wav, emptyList(), emptyList()))
     }
 
+    @Test
+    fun sendsMaxTokensAndSupportsAutoTextTranslationWithLanguageDetection() = runTest {
+        val innerJson = JSONObject()
+            .put("source_language", "de")
+            .put("translated_text", "Welcome to our podcast!")
+            .toString()
+        val apiResponse = JSONObject()
+            .put("choices", org.json.JSONArray().put(JSONObject().put("message", JSONObject().put("content", innerJson))))
+            .toString()
+        val transport = RecordingTransport(HttpResponse(200, apiResponse))
+        val service = OpenAiCompatibleTranslationService(
+            settingsStore = FixedSettingsStore(
+                OnlineTranslationSettings(
+                    apiKey = "or-key",
+                    model = TranslationProviderPreset.OPENROUTER.defaultModel,
+                    baseUrl = TranslationProviderPreset.OPENROUTER.baseUrl,
+                ),
+            ),
+            transport = transport,
+        )
+
+        val result = service.translateAutoText(
+            text = "Willkommen zu unserem Podcast!",
+            suggestedSourceLanguage = Language.ENGLISH,
+            recentContext = emptyList(),
+        )
+
+        assertEquals(
+            CloudAutoTextResult.Success(Language.GERMAN, "Welcome to our podcast!"),
+            result,
+        )
+        val sent = JSONObject(transport.body)
+        assertEquals(256, sent.getInt("max_tokens"))
+        assertFalse(sent.getJSONObject("reasoning").getBoolean("enabled"))
+    }
+
+    @Test
+    fun retriesOnceOnOpenRouter402InFlightBudgetExhaustedAndOnMandatoryReasoning400() = runTest {
+        val budgetTransport = SequenceTransport(
+            ArrayDeque(
+                listOf(
+                    HttpResponse(
+                        402,
+                        """{"error":{"message":"in_flight_budget_exhausted: too many concurrent requests"}}""",
+                    ),
+                    HttpResponse(200, """{"choices":[{"message":{"content":"Good morning"}}]}"""),
+                ),
+            ),
+        )
+        val budgetService = OpenAiCompatibleTranslationService(
+            settingsStore = FixedSettingsStore(
+                OnlineTranslationSettings(
+                    apiKey = "or-key",
+                    model = TranslationProviderPreset.OPENROUTER.defaultModel,
+                    baseUrl = TranslationProviderPreset.OPENROUTER.baseUrl,
+                ),
+            ),
+            transport = budgetTransport,
+        )
+
+        val budgetResult = budgetService.translate("Guten Morgen", TranslationDirection())
+        assertEquals(CloudTranslationResult.Success("Good morning"), budgetResult)
+        assertEquals(2, budgetTransport.bodies.size)
+        assertEquals(512, JSONObject(budgetTransport.bodies[0]).getInt("max_tokens"))
+
+        val reasoningTransport = SequenceTransport(
+            ArrayDeque(
+                listOf(
+                    HttpResponse(400, """{"error":{"message":"Reasoning is mandatory for this model"}}"""),
+                    HttpResponse(200, """{"choices":[{"message":{"content":"Good evening"}}]}"""),
+                ),
+            ),
+        )
+        val reasoningService = OpenAiCompatibleTranslationService(
+            settingsStore = FixedSettingsStore(
+                OnlineTranslationSettings(
+                    apiKey = "or-key",
+                    model = "google/gemini-3.5-flash-lite",
+                    baseUrl = TranslationProviderPreset.OPENROUTER.baseUrl,
+                ),
+            ),
+            transport = reasoningTransport,
+        )
+
+        val reasoningResult = reasoningService.translate("Guten Abend", TranslationDirection())
+        assertEquals(CloudTranslationResult.Success("Good evening"), reasoningResult)
+        assertEquals(2, reasoningTransport.bodies.size)
+        assertTrue(JSONObject(reasoningTransport.bodies[0]).has("reasoning"))
+        assertFalse(JSONObject(reasoningTransport.bodies[1]).has("reasoning"))
+    }
+
     private class FixedSettingsStore(private val settings: OnlineTranslationSettings) : OnlineTranslationSettingsStore {
         override fun load() = settings
         override fun save(
@@ -402,6 +493,15 @@ class OpenAiCompatibleTranslationServiceTest {
             this.headers = headers
             this.body = body
             return response
+        }
+    }
+
+    private class SequenceTransport(private val responses: ArrayDeque<HttpResponse>) : HttpTransport {
+        val bodies = mutableListOf<String>()
+
+        override suspend fun post(url: String, headers: Map<String, String>, body: String): HttpResponse {
+            bodies += body
+            return responses.removeFirst()
         }
     }
 }

@@ -16,6 +16,7 @@ class TranslatorViewModel(
     private val speechRecognizer: SpeechRecognizerPort = NoOpSpeechRecognizer,
     private val onlineSettingsStore: OnlineTranslationSettingsStore? = null,
     private val roomAudioCapture: RoomAudioCapturePort = NoOpRoomAudioCapture,
+    private val liveSpeechPipeline: LiveSpeechPipelinePort = NoOpLiveSpeechPipeline,
 ) : ViewModel() {
     var direction by mutableStateOf(TranslationDirection())
         private set
@@ -47,10 +48,17 @@ class TranslatorViewModel(
         private set
     var roomClipsSent by mutableStateOf(0)
         private set
+    var lastAsrLatencyMs by mutableStateOf<Long?>(null)
+        private set
     var lastClipLatencyMs by mutableStateOf<Long?>(null)
         private set
     var lastLiveNotice by mutableStateOf<String?>(null)
         private set
+    var sherpaModelStatus by mutableStateOf(liveSpeechPipeline.modelStatus())
+        private set
+
+    val isLocalSherpaLiveAvailable: Boolean
+        get() = sherpaModelStatus == SherpaModelStatus.Ready
 
     val isNativeAudioLiveAvailable: Boolean
         get() = mode == ProcessingMode.CLOUD_PREFERRED && cloudService.supportsNativeAudio()
@@ -58,8 +66,10 @@ class TranslatorViewModel(
     private var microphonePermissionGranted = false
     private var onLiveTranscript: ((String) -> Unit)? = null
     private var onLiveAudioClip: ((CapturedAudioClip) -> Unit)? = null
+    private var onLiveSpeechSegment: ((Long, RoomSpeechSegment) -> Unit)? = null
     private var recognitionSessionId = 0L
     private var roomAudioSessionId = 0L
+    private var nextEntryId = 0L
     private var consecutiveRecoveries = 0
     private val audioInFlightSemaphore = Semaphore(MAX_CONCURRENT_AUDIO_CLIPS)
     private val audioCommitMutex = Mutex()
@@ -71,10 +81,22 @@ class TranslatorViewModel(
         speechSynthesizer.setSpeechRate(onlineSettings.speechRate)
     }
 
+    suspend fun downloadLocalSpeechModel(): Boolean {
+        val ok = liveSpeechPipeline.ensureModelsReady { status ->
+            sherpaModelStatus = status
+        }
+        if (ok) {
+            sherpaModelStatus = SherpaModelStatus.Ready
+        }
+        return ok
+    }
+
     fun updateDraft(value: String) { draft = value }
 
     fun reverseDirection() {
-        if (state == ConversationState.Listening && activeLiveCaptureMode != LiveCaptureMode.ROOM_AUDIO) {
+        val inContinuousRoom = activeLiveCaptureMode == LiveCaptureMode.ROOM_AUDIO ||
+            activeLiveCaptureMode == LiveCaptureMode.LOCAL_SHERPA_ASR
+        if (state == ConversationState.Listening && !inContinuousRoom) {
             recognitionSessionId += 1
             speechRecognizer.cancel()
             if (!liveMode) state = ConversationState.Ready
@@ -147,6 +169,7 @@ class TranslatorViewModel(
     fun renameSpeaker(speakerId: String, newName: String) {
         val trimmed = newName.trim()
         if (trimmed.isEmpty()) return
+        liveSpeechPipeline.renameSpeaker(speakerId, trimmed)
         speakers = speakers.map { speaker ->
             if (speaker.id == speakerId) speaker.copy(displayName = trimmed) else speaker
         }
@@ -161,6 +184,8 @@ class TranslatorViewModel(
     fun deleteLocalData() {
         stopLiveMode()
         onlineSettingsStore?.clear()
+        liveSpeechPipeline.deleteDownloadedModels()
+        sherpaModelStatus = liveSpeechPipeline.modelStatus()
         onlineSettings = onlineSettingsStore?.load() ?: OnlineTranslationSettings("")
         speechSynthesizer.setSpeechRate(onlineSettings.speechRate)
         draft = ""
@@ -168,16 +193,21 @@ class TranslatorViewModel(
         history = emptyList()
         speakers = emptyList()
         roomClipsSent = 0
+        lastAsrLatencyMs = null
+        lastClipLatencyMs = null
         lastLiveNotice = null
         showSettings = false
     }
 
     fun clearConversation() {
+        liveSpeechPipeline.resetSpeakers()
         draft = ""
         result = null
         history = emptyList()
         speakers = emptyList()
         roomClipsSent = 0
+        lastAsrLatencyMs = null
+        lastClipLatencyMs = null
         lastLiveNotice = null
     }
 
@@ -208,11 +238,17 @@ class TranslatorViewModel(
     }
 
     fun startLiveMode(onTranscript: (String) -> Unit) =
-        startLiveMode(onTranscript = onTranscript, onAudioClip = {})
+        startLiveMode(onTranscript = onTranscript, onAudioClip = {}, onSpeechSegment = { _, _ -> })
 
     fun startLiveMode(
         onTranscript: (String) -> Unit,
         onAudioClip: (CapturedAudioClip) -> Unit,
+    ) = startLiveMode(onTranscript = onTranscript, onAudioClip = onAudioClip, onSpeechSegment = { _, _ -> })
+
+    fun startLiveMode(
+        onTranscript: (String) -> Unit,
+        onAudioClip: (CapturedAudioClip) -> Unit,
+        onSpeechSegment: (Long, RoomSpeechSegment) -> Unit,
     ) {
         if (!microphonePermissionGranted) {
             state = ConversationState.Failure("Microphone permission is needed to start live translation.")
@@ -223,16 +259,28 @@ class TranslatorViewModel(
         consecutiveRecoveries = 0
         lastLiveNotice = null
         draft = ""
-        if (isNativeAudioLiveAvailable) {
-            activeLiveCaptureMode = LiveCaptureMode.ROOM_AUDIO
-            onLiveTranscript = null
-            onLiveAudioClip = onAudioClip
-            beginRoomAudioCaptureInternal()
-        } else {
-            activeLiveCaptureMode = LiveCaptureMode.SPEECH_RECOGNIZER
-            onLiveTranscript = onTranscript
-            onLiveAudioClip = null
-            beginListeningInternal()
+        when {
+            isLocalSherpaLiveAvailable -> {
+                activeLiveCaptureMode = LiveCaptureMode.LOCAL_SHERPA_ASR
+                onLiveTranscript = null
+                onLiveAudioClip = null
+                onLiveSpeechSegment = onSpeechSegment
+                beginLocalSherpaCaptureInternal()
+            }
+            isNativeAudioLiveAvailable -> {
+                activeLiveCaptureMode = LiveCaptureMode.ROOM_AUDIO
+                onLiveTranscript = null
+                onLiveAudioClip = onAudioClip
+                onLiveSpeechSegment = null
+                beginRoomAudioCaptureInternal()
+            }
+            else -> {
+                activeLiveCaptureMode = LiveCaptureMode.SPEECH_RECOGNIZER
+                onLiveTranscript = onTranscript
+                onLiveAudioClip = null
+                onLiveSpeechSegment = null
+                beginListeningInternal()
+            }
         }
     }
 
@@ -241,17 +289,20 @@ class TranslatorViewModel(
         activeLiveCaptureMode = null
         onLiveTranscript = null
         onLiveAudioClip = null
+        onLiveSpeechSegment = null
         recognitionSessionId += 1
         roomAudioSessionId += 1
         roomSpeechDetected = false
         roomAudioLevel = 0f
         pendingAudioClips = 0
         roomClipsSent = 0
+        lastAsrLatencyMs = null
         lastClipLatencyMs = null
         lastLiveNotice = null
         completedAudioOutcomes.clear()
         speechRecognizer.cancel()
         roomAudioCapture.stop()
+        liveSpeechPipeline.stop()
         speechSynthesizer.stop()
         if (state != ConversationState.Translating) state = ConversationState.Ready
     }
@@ -266,12 +317,232 @@ class TranslatorViewModel(
         }
     }
 
+    private fun beginLocalSherpaCaptureInternal() {
+        val sessionId = ++roomAudioSessionId
+        state = ConversationState.Listening
+        roomSpeechDetected = false
+        roomAudioLevel = 0f
+        roomClipsSent = 0
+        lastAsrLatencyMs = null
+        lastClipLatencyMs = null
+        liveSpeechPipeline.start(
+            onSegmentReady = { segment ->
+                if (sessionId != roomAudioSessionId || !liveMode) return@start
+                val lastSameSpeaker = history.lastOrNull()?.takeIf { it.speakerId == segment.speakerId }
+                val cleaned = if (lastSameSpeaker != null) {
+                    TranscriptStitcher.deduplicateOverlap(lastSameSpeaker.sourceText, segment.transcript)
+                } else {
+                    segment.transcript.trim()
+                }
+                if (cleaned.isBlank()) return@start
+
+                // Merge neural speaker profiles while preserving any custom names.
+                speakers = mergeSpeakers(speakers, segment.speakersSnapshot, emptyList())
+                val resolvedName = speakers.firstOrNull { it.id == segment.speakerId }?.displayName
+                    ?: segment.speakerName
+
+                val entryId = ++nextEntryId
+                val pendingEntry = TranslationResult(
+                    sourceText = cleaned,
+                    translatedText = "",
+                    direction = TranslationDirection(segment.detectedLanguage, segment.detectedLanguage.other()),
+                    origin = if (mode == ProcessingMode.OFFLINE_ONLY) TranslationOrigin.OFFLINE else TranslationOrigin.ONLINE,
+                    speakerName = resolvedName,
+                    speakerId = segment.speakerId,
+                    entryId = entryId,
+                    timestampMs = segment.timestampMs,
+                    isPendingTranslation = true,
+                )
+                history = (history + pendingEntry).takeLast(MAX_CONVERSATION_ENTRIES)
+                lastAsrLatencyMs = segment.asrLatencyMs
+                roomClipsSent += 1
+                pendingAudioClips += 1
+                if (state != ConversationState.Speaking) {
+                    state = ConversationState.Translating
+                }
+                onLiveSpeechSegment?.invoke(entryId, segment.copy(transcript = cleaned))
+            },
+            onSpeechActivity = { speaking, level ->
+                if (sessionId != roomAudioSessionId || !liveMode) return@start
+                roomSpeechDetected = speaking
+                roomAudioLevel = level
+            },
+            onError = { message ->
+                if (sessionId != roomAudioSessionId) return@start
+                liveMode = false
+                activeLiveCaptureMode = null
+                onLiveSpeechSegment = null
+                roomSpeechDetected = false
+                roomAudioLevel = 0f
+                pendingAudioClips = 0
+                state = ConversationState.Failure(message)
+            },
+        )
+    }
+
+    suspend fun translateLiveSpeechSegment(entryId: Long, segment: RoomSpeechSegment) {
+        if (!liveMode || activeLiveCaptureMode != LiveCaptureMode.LOCAL_SHERPA_ASR) {
+            pendingAudioClips = (pendingAudioClips - 1).coerceAtLeast(0)
+            return
+        }
+        val sessionId = roomAudioSessionId
+        val contextSnapshot = history
+            .filter { !it.isPendingTranslation && it.entryId != entryId }
+            .takeLast(MAX_AUDIO_CONTEXT_TURNS)
+
+        val startedAtMs = System.currentTimeMillis()
+        val resolvedResult: TranslationResult = try {
+            audioInFlightSemaphore.withPermit {
+                translateSegmentText(segment, contextSnapshot)
+            }
+        } catch (err: Exception) {
+            val dir = TranslationDirection(segment.detectedLanguage, segment.detectedLanguage.other())
+            offlineSegmentFallback(segment, dir, err.message ?: "Translation failed")
+        }
+        val elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
+
+        audioCommitMutex.withLock {
+            pendingAudioClips = (pendingAudioClips - 1).coerceAtLeast(0)
+            if (sessionId != roomAudioSessionId) return
+
+            lastClipLatencyMs = elapsedMs
+            if (resolvedResult.origin == TranslationOrigin.ONLINE) {
+                lastLiveNotice = null
+            } else if (resolvedResult.offlineFallbackReason != null) {
+                lastLiveNotice = resolvedResult.offlineFallbackReason
+            }
+
+            val currentDisplayName = speakers.firstOrNull { it.id == segment.speakerId }?.displayName
+                ?: segment.speakerName
+            val finalEntry = resolvedResult.copy(
+                speakerName = currentDisplayName,
+                speakerId = segment.speakerId,
+                entryId = entryId,
+                timestampMs = segment.timestampMs,
+                isPendingTranslation = false,
+            )
+
+            // Update speaker primary language if unset
+            speakers = speakers.map { sp ->
+                if (sp.id == segment.speakerId && sp.primaryLanguage == null) {
+                    sp.copy(primaryLanguage = finalEntry.direction.source)
+                } else {
+                    sp
+                }
+            }
+
+            val mutable = history.toMutableList()
+            val idx = mutable.indexOfFirst { it.entryId == entryId }
+            if (idx >= 0) {
+                val prev = if (idx > 0) mutable[idx - 1] else null
+                val gapMs = if (prev != null) (finalEntry.timestampMs - prev.timestampMs).coerceAtLeast(0L) else Long.MAX_VALUE
+                if (prev != null &&
+                    !prev.isPendingTranslation &&
+                    prev.origin == finalEntry.origin &&
+                    TranscriptStitcher.shouldCoalesce(
+                        previous = prev,
+                        nextSpeakerId = finalEntry.speakerId,
+                        nextSourceLanguage = finalEntry.direction.source,
+                        gapMs = gapMs,
+                    )
+                ) {
+                    val merged = prev.copy(
+                        sourceText = TranscriptStitcher.joinText(prev.sourceText, finalEntry.sourceText),
+                        translatedText = TranscriptStitcher.joinText(prev.translatedText, finalEntry.translatedText),
+                        timestampMs = finalEntry.timestampMs,
+                    )
+                    mutable[idx - 1] = merged
+                    mutable.removeAt(idx)
+                    result = merged
+                } else {
+                    mutable[idx] = finalEntry
+                    result = finalEntry
+                }
+                history = mutable.toList()
+            } else {
+                history = (history + finalEntry).takeLast(MAX_CONVERSATION_ENTRIES)
+                result = finalEntry
+            }
+
+            if (onlineSettings.autoSpeak && liveMode && finalEntry.translatedText.isNotBlank()) {
+                speakLocalSherpaEntry(finalEntry, sessionId)
+            } else if (liveMode && state != ConversationState.Speaking && pendingAudioClips == 0) {
+                state = ConversationState.Listening
+            }
+        }
+    }
+
+    private suspend fun translateSegmentText(
+        segment: RoomSpeechSegment,
+        recentContext: List<TranslationResult>,
+    ): TranslationResult {
+        val suggestedDir = TranslationDirection(segment.detectedLanguage, segment.detectedLanguage.other())
+        if (mode == ProcessingMode.OFFLINE_ONLY) {
+            return TranslationResult(
+                sourceText = segment.transcript,
+                translatedText = localEngine.translate(segment.transcript, suggestedDir),
+                direction = suggestedDir,
+                origin = TranslationOrigin.OFFLINE,
+                speakerName = segment.speakerName,
+                speakerId = segment.speakerId,
+            )
+        }
+        return when (val outcome = cloudService.translateAutoText(segment.transcript, segment.detectedLanguage, recentContext)) {
+            is CloudAutoTextResult.Success -> {
+                val dir = TranslationDirection(outcome.sourceLanguage, outcome.sourceLanguage.other())
+                TranslationResult(
+                    sourceText = segment.transcript,
+                    translatedText = outcome.translatedText,
+                    direction = dir,
+                    origin = TranslationOrigin.ONLINE,
+                    speakerName = segment.speakerName,
+                    speakerId = segment.speakerId,
+                )
+            }
+            CloudAutoTextResult.Timeout ->
+                offlineSegmentFallback(segment, suggestedDir, "Online translation timed out")
+            is CloudAutoTextResult.Failure ->
+                offlineSegmentFallback(segment, suggestedDir, outcome.message)
+        }
+    }
+
+    private suspend fun offlineSegmentFallback(
+        segment: RoomSpeechSegment,
+        dir: TranslationDirection,
+        reason: String,
+    ): TranslationResult = TranslationResult(
+        sourceText = segment.transcript,
+        translatedText = localEngine.translate(segment.transcript, dir),
+        direction = dir,
+        origin = TranslationOrigin.OFFLINE_BACKUP,
+        offlineFallbackReason = reason,
+        speakerName = segment.speakerName,
+        speakerId = segment.speakerId,
+    )
+
+    private fun speakLocalSherpaEntry(entry: TranslationResult, sessionId: Long) {
+        liveSpeechPipeline.pause()
+        state = ConversationState.Speaking
+        speechSynthesizer.speak(entry.translatedText, entry.direction.target) {
+            if (liveMode &&
+                activeLiveCaptureMode == LiveCaptureMode.LOCAL_SHERPA_ASR &&
+                sessionId == roomAudioSessionId
+            ) {
+                liveSpeechPipeline.resume()
+                state = if (pendingAudioClips > 0) ConversationState.Translating else ConversationState.Listening
+            } else if (state == ConversationState.Speaking) {
+                state = ConversationState.Ready
+            }
+        }
+    }
+
     private fun beginRoomAudioCaptureInternal() {
         val sessionId = ++roomAudioSessionId
         state = ConversationState.Listening
         roomSpeechDetected = false
         roomAudioLevel = 0f
         roomClipsSent = 0
+        lastAsrLatencyMs = null
         lastClipLatencyMs = null
         nextAudioClipSeq = 0L
         nextAudioCommitSeq = 1L
@@ -388,6 +659,8 @@ class TranslatorViewModel(
                         origin = TranslationOrigin.ONLINE,
                         speakerName = displayNameById[seg.speakerId] ?: seg.speakerLabel,
                         speakerId = seg.speakerId,
+                        entryId = ++nextEntryId,
+                        timestampMs = System.currentTimeMillis(),
                     )
                 }
                 if (newEntries.isNotEmpty()) {
@@ -486,7 +759,6 @@ class TranslatorViewModel(
             val existing = byId[candidate.id]
             byId[candidate.id] = if (existing != null) {
                 existing.copy(
-                    // Preserve any custom name the user already assigned (even while clip was in flight).
                     voiceSummary = candidate.voiceSummary.ifBlank { existing.voiceSummary },
                     primaryLanguage = existing.primaryLanguage ?: candidate.primaryLanguage,
                 )
@@ -540,9 +812,6 @@ class TranslatorViewModel(
             },
             onError = { error ->
                 if (sessionId != recognitionSessionId) return@start
-                // A live conversation reopens the microphone between turns, and the recognition
-                // service can drop that first attempt. Retry rather than ending the conversation,
-                // but give up if nothing is getting through so a failing recognizer cannot spin.
                 if (liveMode && error.recoverable && consecutiveRecoveries < MAX_CONSECUTIVE_RECOVERIES) {
                     consecutiveRecoveries += 1
                     beginListeningInternal()
@@ -568,10 +837,12 @@ class TranslatorViewModel(
         activeLiveCaptureMode = null
         onLiveTranscript = null
         onLiveAudioClip = null
+        onLiveSpeechSegment = null
         recognitionSessionId += 1
         roomAudioSessionId += 1
         speechRecognizer.cancel()
         roomAudioCapture.stop()
+        liveSpeechPipeline.stop()
         state = ConversationState.Ready
     }
 
@@ -580,17 +851,24 @@ class TranslatorViewModel(
     }
 
     fun speakTranslation(translation: TranslationResult) {
-        speechSynthesizer.speak(translation.translatedText, translation.direction.target)
+        if (translation.translatedText.isNotBlank()) {
+            speechSynthesizer.speak(translation.translatedText, translation.direction.target)
+        }
     }
 
     fun stopSpeaking() {
         speechSynthesizer.stop()
         if (state == ConversationState.Speaking) {
-            if (liveMode && activeLiveCaptureMode == LiveCaptureMode.ROOM_AUDIO) {
-                roomAudioCapture.resume()
-                state = ConversationState.Listening
-            } else {
-                state = ConversationState.Ready
+            when {
+                liveMode && activeLiveCaptureMode == LiveCaptureMode.LOCAL_SHERPA_ASR -> {
+                    liveSpeechPipeline.resume()
+                    state = ConversationState.Listening
+                }
+                liveMode && activeLiveCaptureMode == LiveCaptureMode.ROOM_AUDIO -> {
+                    roomAudioCapture.resume()
+                    state = ConversationState.Listening
+                }
+                else -> state = ConversationState.Ready
             }
         }
     }
@@ -658,6 +936,8 @@ class TranslatorViewModel(
                 direction = turnDirection,
                 origin = TranslationOrigin.ONLINE,
                 speakerName = speakerName(turnDirection.source),
+                entryId = ++nextEntryId,
+                timestampMs = System.currentTimeMillis(),
             )
             CloudTranslationResult.Timeout -> offlineResult(sourceText, turnDirection, "Online translation timed out")
             is CloudTranslationResult.Failure -> offlineResult(sourceText, turnDirection, cloudResult.message)
@@ -675,6 +955,8 @@ class TranslatorViewModel(
         origin = if (fallbackReason == null) TranslationOrigin.OFFLINE else TranslationOrigin.OFFLINE_BACKUP,
         offlineFallbackReason = fallbackReason,
         speakerName = speakerName(turnDirection.source),
+        entryId = ++nextEntryId,
+        timestampMs = System.currentTimeMillis(),
     )
 
     private fun speakerName(language: Language): String = when (language) {
@@ -697,6 +979,7 @@ class TranslatorViewModel(
     }
 
     override fun onCleared() {
+        liveSpeechPipeline.destroy()
         roomAudioCapture.destroy()
         speechSynthesizer.shutdown()
         speechRecognizer.destroy()

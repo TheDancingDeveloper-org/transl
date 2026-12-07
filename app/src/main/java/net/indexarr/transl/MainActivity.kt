@@ -65,6 +65,7 @@ private class TranslatorViewModelFactory(
             speechRecognizer = AndroidSpeechRecognizer(appContext),
             onlineSettingsStore = settingsStore,
             roomAudioCapture = AndroidRoomAudioCapture(),
+            liveSpeechPipeline = SherpaLiveRoomEngine(appContext),
         ) as T
     }
 }

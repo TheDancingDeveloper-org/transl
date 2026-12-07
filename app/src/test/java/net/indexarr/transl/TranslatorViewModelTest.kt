@@ -636,6 +636,169 @@ class TranslatorViewModelTest {
         assertEquals(ConversationState.Listening, viewModel.state)
     }
 
+    @Test
+    fun localSherpaPipelineShowsInstantPendingTranscriptCoalescesSameSpeakerAndTracksMetrics() = runTest {
+        val sherpa = FakeLiveSpeechPipeline(initialStatus = SherpaModelStatus.Ready)
+        val cloud = QueueingAutoTextCloudService(
+            ArrayDeque(
+                listOf(
+                    CloudAutoTextResult.Success(Language.GERMAN, "I think we should"),
+                    CloudAutoTextResult.Success(Language.GERMAN, "go home soon."),
+                    CloudAutoTextResult.Success(Language.ENGLISH, "Gute Idee!"),
+                ),
+            ),
+        )
+        val viewModel = TranslatorViewModel(
+            localEngine = FixedLocalEngine,
+            cloudService = cloud,
+            liveSpeechPipeline = sherpa,
+            onlineSettingsStore = InMemorySettingsStore(OnlineTranslationSettings(apiKey = "ds-key")),
+        )
+        viewModel.onMicrophonePermissionResult(true)
+
+        val dispatched = mutableListOf<Pair<Long, RoomSpeechSegment>>()
+        viewModel.startLiveMode(
+            onTranscript = {},
+            onAudioClip = {},
+            onSpeechSegment = { id, seg -> dispatched += id to seg },
+        )
+
+        // Works with DeepSeek (non-audio) when local Sherpa model is ready!
+        assertEquals(LiveCaptureMode.LOCAL_SHERPA_ASR, viewModel.activeLiveCaptureMode)
+        assertTrue(sherpa.started)
+
+        val seg1 = RoomSpeechSegment(
+            transcript = "Ich glaube wir sollten",
+            detectedLanguage = Language.GERMAN,
+            speakerId = "speaker_1",
+            speakerName = "Speaker 1",
+            durationMs = 1_600L,
+            asrLatencyMs = 310L,
+            speakerEmbeddingLatencyMs = 38L,
+            timestampMs = 10_000L,
+            speakersSnapshot = listOf(SpeakerProfile("speaker_1", "Speaker 1", "On-device neural voice profile (1 clips)")),
+        )
+        sherpa.emitSegment(seg1)
+
+        // Phase 1: source transcript appears IMMEDIATELY as pending before network returns
+        assertEquals(1, viewModel.history.size)
+        assertTrue(viewModel.history[0].isPendingTranslation)
+        assertEquals("Ich glaube wir sollten", viewModel.history[0].sourceText)
+        assertEquals("", viewModel.history[0].translatedText)
+        assertEquals(310L, viewModel.lastAsrLatencyMs)
+        assertEquals(1, dispatched.size)
+
+        // Phase 2: cloud text translation fills the card in place
+        viewModel.translateLiveSpeechSegment(dispatched[0].first, dispatched[0].second)
+        assertEquals(1, viewModel.history.size)
+        assertFalse(viewModel.history[0].isPendingTranslation)
+        assertEquals("I think we should", viewModel.history[0].translatedText)
+        assertEquals(Language.GERMAN, viewModel.speakers.single().primaryLanguage)
+
+        // Same-speaker continuation with 2-word overlap -> deduped & coalesced into one growing bubble
+        val seg2 = RoomSpeechSegment(
+            transcript = "wir sollten bald nach Hause gehen.",
+            detectedLanguage = Language.GERMAN,
+            speakerId = "speaker_1",
+            speakerName = "Speaker 1",
+            durationMs = 1_800L,
+            asrLatencyMs = 280L,
+            speakerEmbeddingLatencyMs = 35L,
+            timestampMs = 12_000L,
+            speakersSnapshot = listOf(SpeakerProfile("speaker_1", "Speaker 1", "On-device neural voice profile (2 clips)")),
+        )
+        sherpa.emitSegment(seg2)
+        assertEquals("bald nach Hause gehen.", dispatched[1].second.transcript)
+        viewModel.translateLiveSpeechSegment(dispatched[1].first, dispatched[1].second)
+
+        assertEquals(1, viewModel.history.size)
+        assertEquals("Ich glaube wir sollten bald nach Hause gehen.", viewModel.history[0].sourceText)
+        assertEquals("I think we should go home soon.", viewModel.history[0].translatedText)
+
+        // Second speaker speaking English -> starts a new card
+        val seg3 = RoomSpeechSegment(
+            transcript = "Good idea!",
+            detectedLanguage = Language.ENGLISH,
+            speakerId = "speaker_2",
+            speakerName = "Speaker 2",
+            durationMs = 1_500L,
+            asrLatencyMs = 190L,
+            speakerEmbeddingLatencyMs = 41L,
+            timestampMs = 13_200L,
+            speakersSnapshot = listOf(
+                SpeakerProfile("speaker_1", "Speaker 1"),
+                SpeakerProfile("speaker_2", "Speaker 2"),
+            ),
+        )
+        sherpa.emitSegment(seg3)
+        viewModel.translateLiveSpeechSegment(dispatched[2].first, dispatched[2].second)
+
+        assertEquals(2, viewModel.history.size)
+        assertEquals("Speaker 2", viewModel.history[1].speakerName)
+        assertEquals(Language.ENGLISH, viewModel.history[1].direction.source)
+        assertEquals("Gute Idee!", viewModel.history[1].translatedText)
+
+        // Renaming propagates to pipeline, speaker chips, and history
+        viewModel.renameSpeaker("speaker_2", "Claire")
+        assertEquals("Claire", sherpa.renamedSpeakers["speaker_2"])
+        assertEquals("Claire", viewModel.history[1].speakerName)
+    }
+
+    @Test
+    fun localSherpaPipelineFallsBackToOfflineAndPausesDuringAutoSpeakAndDeletesModels() = runTest {
+        val sherpa = FakeLiveSpeechPipeline(initialStatus = SherpaModelStatus.Ready)
+        val synthesizer = CompletingSpeechSynthesizer()
+        val viewModel = TranslatorViewModel(
+            localEngine = FixedLocalEngine,
+            cloudService = FailedCloudService,
+            speechSynthesizer = synthesizer,
+            liveSpeechPipeline = sherpa,
+            onlineSettingsStore = InMemorySettingsStore(OnlineTranslationSettings(apiKey = "key", autoSpeak = true)),
+        )
+        viewModel.onMicrophonePermissionResult(true)
+
+        var lastEntryId = 0L
+        var lastSegment: RoomSpeechSegment? = null
+        viewModel.startLiveMode(
+            onTranscript = {},
+            onAudioClip = {},
+            onSpeechSegment = { id, seg ->
+                lastEntryId = id
+                lastSegment = seg
+            },
+        )
+
+        sherpa.emitSegment(
+            RoomSpeechSegment(
+                transcript = "Guten Abend",
+                detectedLanguage = Language.GERMAN,
+                speakerId = "speaker_1",
+                speakerName = "Speaker 1",
+                durationMs = 1_500L,
+                asrLatencyMs = 240L,
+                speakerEmbeddingLatencyMs = 30L,
+                timestampMs = 5_000L,
+                speakersSnapshot = listOf(SpeakerProfile("speaker_1", "Speaker 1")),
+            ),
+        )
+        viewModel.translateLiveSpeechSegment(lastEntryId, requireNotNull(lastSegment))
+
+        // Cloud failed -> offline backup fills the card and pauses pipeline during TTS
+        assertEquals(TranslationOrigin.OFFLINE_BACKUP, viewModel.history.single().origin)
+        assertEquals("local: Guten Abend", viewModel.history.single().translatedText)
+        assertTrue(sherpa.paused)
+        assertEquals(ConversationState.Speaking, viewModel.state)
+
+        synthesizer.finishNext()
+        assertFalse(sherpa.paused)
+        assertEquals(ConversationState.Listening, viewModel.state)
+
+        // Deleting local data clears downloaded speech models too
+        viewModel.deleteLocalData()
+        assertTrue(sherpa.deletedModels)
+        assertEquals(SherpaModelStatus.NotDownloaded, viewModel.sherpaModelStatus)
+    }
+
     private object FixedLocalEngine : LocalTranslationEngine {
         override suspend fun translate(text: String, direction: TranslationDirection) = "local: $text"
     }
@@ -752,6 +915,63 @@ class TranslatorViewModelTest {
         override fun resume() { paused = false }
         override fun stop() { stopped = true }
         fun emitClip(clip: CapturedAudioClip) = requireNotNull(onClipReady).invoke(clip)
+    }
+
+    private class QueueingAutoTextCloudService(
+        private val responses: ArrayDeque<CloudAutoTextResult>,
+    ) : CloudTranslationService {
+        override suspend fun translate(text: String, direction: TranslationDirection) =
+            CloudTranslationResult.Success("ok")
+
+        override suspend fun translateAutoText(
+            text: String,
+            suggestedSourceLanguage: Language,
+            recentContext: List<TranslationResult>,
+        ): CloudAutoTextResult = responses.removeFirst()
+    }
+
+    private class FakeLiveSpeechPipeline(
+        initialStatus: SherpaModelStatus = SherpaModelStatus.NotDownloaded,
+    ) : LiveSpeechPipelinePort {
+        private var status: SherpaModelStatus = initialStatus
+        private var onSegmentReady: ((RoomSpeechSegment) -> Unit)? = null
+        var started = false
+        var paused = false
+        var stopped = false
+        var deletedModels = false
+        val renamedSpeakers = mutableMapOf<String, String>()
+
+        override fun modelStatus(): SherpaModelStatus = status
+
+        override suspend fun ensureModelsReady(onProgress: (SherpaModelStatus) -> Unit): Boolean {
+            status = SherpaModelStatus.Ready
+            onProgress(status)
+            return true
+        }
+
+        override fun start(
+            onSegmentReady: (RoomSpeechSegment) -> Unit,
+            onSpeechActivity: (isSpeaking: Boolean, level: Float) -> Unit,
+            onError: (String) -> Unit,
+        ) {
+            started = true
+            paused = false
+            stopped = false
+            this.onSegmentReady = onSegmentReady
+        }
+
+        override fun pause() { paused = true }
+        override fun resume() { paused = false }
+        override fun stop() { stopped = true }
+        override fun renameSpeaker(speakerId: String, newName: String) {
+            renamedSpeakers[speakerId] = newName
+        }
+        override fun resetSpeakers() = Unit
+        override fun deleteDownloadedModels() {
+            deletedModels = true
+            status = SherpaModelStatus.NotDownloaded
+        }
+        fun emitSegment(segment: RoomSpeechSegment) = requireNotNull(onSegmentReady).invoke(segment)
     }
 
     private class CompletingSpeechSynthesizer : SpeechSynthesizer {

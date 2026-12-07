@@ -51,6 +51,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -99,7 +100,13 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
                 viewModel.startLiveMode(
                     onTranscript = { scope.launch { viewModel.translateLiveTranscript() } },
                     onAudioClip = { clip -> scope.launch { viewModel.translateLiveAudioClip(clip) } },
+                    onSpeechSegment = { entryId, segment ->
+                        scope.launch { viewModel.translateLiveSpeechSegment(entryId, segment) }
+                    },
                 )
+            },
+            onDownloadLocalModel = {
+                scope.launch { viewModel.downloadLocalSpeechModel() }
             },
             onSpeakerClick = { speaker -> renamingSpeaker = speaker },
         )
@@ -107,6 +114,7 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
         if (viewModel.history.isEmpty()) {
             EmptyConversation(
                 liveMode = viewModel.liveMode,
+                localSherpaMode = viewModel.isLocalSherpaLiveAvailable,
                 roomAudioMode = viewModel.isNativeAudioLiveAvailable,
                 modifier = Modifier.weight(1f),
             )
@@ -175,10 +183,14 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
 private fun ConversationControls(
     viewModel: TranslatorViewModel,
     onStartLive: () -> Unit,
+    onDownloadLocalModel: () -> Unit,
     onSpeakerClick: (SpeakerProfile) -> Unit,
 ) {
     val activeProvider = TranslationProviderPreset.matching(viewModel.onlineSettings.baseUrl)
+    val inLocalSherpaLive = viewModel.liveMode && viewModel.activeLiveCaptureMode == LiveCaptureMode.LOCAL_SHERPA_ASR
     val inRoomAudioLive = viewModel.liveMode && viewModel.activeLiveCaptureMode == LiveCaptureMode.ROOM_AUDIO
+    val inContinuousRoom = inLocalSherpaLive || inRoomAudioLive
+    val localSherpaReady = viewModel.isLocalSherpaLiveAvailable
     val roomAudioReady = viewModel.isNativeAudioLiveAvailable
 
     Card(
@@ -194,29 +206,40 @@ private fun ConversationControls(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        if (inRoomAudioLive || roomAudioReady) {
-                            "Multi-speaker room"
-                        } else {
-                            viewModel.currentSpeakerName()
+                        when {
+                            inLocalSherpaLive || localSherpaReady -> "Fast local room mode"
+                            inRoomAudioLive || roomAudioReady -> "Multi-speaker room"
+                            else -> viewModel.currentSpeakerName()
                         },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        if (inRoomAudioLive || roomAudioReady) {
-                            "Auto DE ↔ EN · silent room mic"
-                        } else {
-                            "${viewModel.direction.source.label} → ${viewModel.direction.target.label}"
+                        when {
+                            inLocalSherpaLive || localSherpaReady ->
+                                "Silero VAD + Parakeet DE ↔ EN · neural speakers"
+                            inRoomAudioLive || roomAudioReady ->
+                                "Auto DE ↔ EN · silent room mic"
+                            else ->
+                                "${viewModel.direction.source.label} → ${viewModel.direction.target.label}"
                         },
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                if (!inRoomAudioLive) {
+                if (!inContinuousRoom) {
                     OutlinedButton(
                         onClick = viewModel::reverseDirection,
                         enabled = viewModel.state != ConversationState.Translating &&
                             viewModel.state != ConversationState.Speaking,
-                    ) { Text(if (roomAudioReady) "${viewModel.direction.source.code.uppercase()} → ${viewModel.direction.target.code.uppercase()}" else "Swap speaker") }
+                    ) {
+                        Text(
+                            if (localSherpaReady || roomAudioReady) {
+                                "${viewModel.direction.source.code.uppercase()} → ${viewModel.direction.target.code.uppercase()}"
+                            } else {
+                                "Swap speaker"
+                            },
+                        )
+                    }
                 }
             }
             Row(
@@ -241,6 +264,48 @@ private fun ConversationControls(
                     onClick = viewModel::toggleAutoSpeak,
                     label = { Text("Auto voice") },
                 )
+            }
+            when (val modelStatus = viewModel.sherpaModelStatus) {
+                SherpaModelStatus.Ready -> Unit
+                is SherpaModelStatus.Downloading -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            modelStatus.stage,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        LinearProgressIndicator(
+                            progress = { modelStatus.percent.coerceIn(0, 100) / 100f },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                SherpaModelStatus.NotDownloaded,
+                is SherpaModelStatus.Error,
+                -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        OutlinedButton(
+                            onClick = onDownloadLocalModel,
+                            enabled = !viewModel.liveMode,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Download fast on-device speech model (~464 MB)")
+                        }
+                        if (modelStatus is SherpaModelStatus.Error) {
+                            Text(
+                                modelStatus.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        } else {
+                            Text(
+                                "Adds ~400 ms on-device DE ↔ EN transcription + neural speakers for OpenRouter, DeepSeek, Custom & Offline.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
             }
             if (viewModel.speakers.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -273,7 +338,7 @@ private fun ConversationControls(
             }
             if (viewModel.mode == ProcessingMode.CLOUD_PREFERRED && !viewModel.onlineSettings.isComplete) {
                 Text(
-                    "Add a ${activeProvider.label} API key in Settings. Use OpenRouter for silent multi-speaker room audio.",
+                    "Add a ${activeProvider.label} API key in Settings, or switch to Offline only.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -284,6 +349,7 @@ private fun ConversationControls(
 @Composable
 private fun EmptyConversation(
     liveMode: Boolean,
+    localSherpaMode: Boolean,
     roomAudioMode: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -296,10 +362,14 @@ private fun EmptyConversation(
             Spacer(Modifier.height(8.dp))
             Text(
                 when {
+                    liveMode && localSherpaMode ->
+                        "Listening locally with Silero VAD, neural speaker tracking, and Parakeet DE ↔ EN. Transcripts appear instantly while translations stream in."
                     liveMode && roomAudioMode ->
                         "Listening silently to the room. German and English speakers will be detected and translated automatically."
                     liveMode ->
                         "Speak naturally. Each translated turn will appear here."
+                    localSherpaMode ->
+                        "Start live conversation for fast on-device DE ↔ EN transcription and automatic multi-speaker translation."
                     roomAudioMode ->
                         "Start live conversation for automatic DE ↔ EN multi-speaker translation, or hold the microphone for a single turn."
                     else ->
@@ -347,15 +417,34 @@ private fun ConversationTurn(
                 )
                 Text(entry.sourceText, style = MaterialTheme.typography.bodyMedium)
                 HorizontalDivider()
-                Text(entry.translatedText, style = MaterialTheme.typography.titleMedium)
+                if (entry.isPendingTranslation) {
+                    Text(
+                        "Translating…",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontStyle = FontStyle.Italic,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Text(entry.translatedText, style = MaterialTheme.typography.titleMedium)
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        entry.origin.label(entry.offlineFallbackReason),
+                        if (entry.isPendingTranslation) {
+                            "On-device transcript · translating…"
+                        } else {
+                            entry.origin.label(entry.offlineFallbackReason)
+                        },
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.labelSmall,
                     )
-                    TextButton(onClick = onSpeak) { Text("Speak") }
-                    TextButton(onClick = onCopy) { Text("Copy") }
+                    TextButton(
+                        onClick = onSpeak,
+                        enabled = !entry.isPendingTranslation && entry.translatedText.isNotBlank(),
+                    ) { Text("Speak") }
+                    TextButton(
+                        onClick = onCopy,
+                        enabled = !entry.isPendingTranslation && entry.translatedText.isNotBlank(),
+                    ) { Text("Copy") }
                 }
             }
         }
@@ -382,7 +471,10 @@ private fun Composer(
                     modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (viewModel.activeLiveCaptureMode == LiveCaptureMode.ROOM_AUDIO) {
+                    val inRoomPipeline = viewModel.activeLiveCaptureMode == LiveCaptureMode.LOCAL_SHERPA_ASR ||
+                        viewModel.activeLiveCaptureMode == LiveCaptureMode.ROOM_AUDIO
+                    if (inRoomPipeline) {
+                        val isLocalSherpa = viewModel.activeLiveCaptureMode == LiveCaptureMode.LOCAL_SHERPA_ASR
                         val metricsSuffix = buildString {
                             if (viewModel.pendingAudioClips > 0) {
                                 append(" · ${viewModel.pendingAudioClips} translating")
@@ -391,14 +483,25 @@ private fun Composer(
                                 append(" · ${viewModel.roomClipsSent} clip")
                                 if (viewModel.roomClipsSent != 1) append("s")
                             }
-                            viewModel.lastClipLatencyMs?.let { ms ->
-                                append(" · ${ms}ms")
+                            if (isLocalSherpa) {
+                                viewModel.lastAsrLatencyMs?.let { ms ->
+                                    append(" · ASR ${ms}ms")
+                                }
+                                viewModel.lastClipLatencyMs?.let { ms ->
+                                    append(" · API ${ms}ms")
+                                }
+                            } else {
+                                viewModel.lastClipLatencyMs?.let { ms ->
+                                    append(" · ${ms}ms")
+                                }
                             }
                         }
                         val statusLabel = when {
                             viewModel.state == ConversationState.Speaking -> "Speaking translation…$metricsSuffix"
                             viewModel.roomSpeechDetected -> "Hearing speech…$metricsSuffix"
-                            viewModel.state == ConversationState.Translating -> "Translating room clip…$metricsSuffix"
+                            viewModel.state == ConversationState.Translating ->
+                                if (isLocalSherpa) "Translating…$metricsSuffix" else "Translating room clip…$metricsSuffix"
+                            isLocalSherpa -> "Listening locally (DE ↔ EN)…$metricsSuffix"
                             else -> "Listening silently to room (DE ↔ EN)…$metricsSuffix"
                         }
                         Text(statusLabel, style = MaterialTheme.typography.labelLarge)
@@ -555,7 +658,7 @@ private fun OnlineSettingsDialog(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    "In OpenRouter room mode, speakers are tracked as Speaker 1, Speaker 2, … and can be renamed by tapping their chip.",
+                    "In local Parakeet or OpenRouter room mode, speakers are tracked as Speaker 1, Speaker 2, … and can be renamed by tapping their chip.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 OutlinedTextField(
@@ -708,7 +811,9 @@ private fun OnlineSettingsDialog(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
-                TextButton(onClick = onDeleteLocalData) { Text("Delete all local app data") }
+                TextButton(onClick = onDeleteLocalData) {
+                    Text("Delete all local app data & speech models")
+                }
                 Text(
                     "Transl v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
                     style = MaterialTheme.typography.bodySmall,

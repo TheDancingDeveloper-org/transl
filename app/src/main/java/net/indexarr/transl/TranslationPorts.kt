@@ -44,6 +44,19 @@ interface CloudTranslationService {
 
     suspend fun translate(text: String, direction: TranslationDirection): CloudTranslationResult
 
+    suspend fun translateAutoText(
+        text: String,
+        suggestedSourceLanguage: Language,
+        recentContext: List<TranslationResult> = emptyList(),
+    ): CloudAutoTextResult {
+        val dir = TranslationDirection(suggestedSourceLanguage, suggestedSourceLanguage.other())
+        return when (val res = translate(text, dir)) {
+            is CloudTranslationResult.Success -> CloudAutoTextResult.Success(suggestedSourceLanguage, res.translatedText)
+            CloudTranslationResult.Timeout -> CloudAutoTextResult.Timeout
+            is CloudTranslationResult.Failure -> CloudAutoTextResult.Failure(res.message)
+        }
+    }
+
     suspend fun translateAudio(
         audioWav: ByteArray,
         knownSpeakers: List<SpeakerProfile>,

@@ -32,17 +32,18 @@ data class TranslationDirection(
 
 /**
  * Cloud preferred sends finished transcripts (or short room audio clips when using an
- * audio-capable OpenRouter model in live mode) to the user's authenticated translation service.
- * Offline only never makes a network request.
+ * audio-capable OpenRouter model without the local Parakeet model) to the user's authenticated
+ * translation service. Offline only never makes a network request.
  */
 enum class ProcessingMode { CLOUD_PREFERRED, OFFLINE_ONLY }
 
 /**
  * Selects how live conversation mode captures speech:
- * - [ROOM_AUDIO]: silent Android AudioRecord + adaptive VAD + OpenRouter native audio (multi-speaker, auto DE ↔ EN).
- * - [SPEECH_RECOGNIZER]: Android SpeechRecognizer turn-by-turn text pipeline (DeepSeek / offline).
+ * - [LOCAL_SHERPA_ASR]: on-device Silero VAD + 3D-Speaker CAM++ neural embeddings + Parakeet-TDT-v3 DE/EN ASR → fast text translation (works with OpenRouter, DeepSeek, or Offline ML Kit).
+ * - [ROOM_AUDIO]: silent Android AudioRecord + adaptive VAD + OpenRouter native audio.
+ * - [SPEECH_RECOGNIZER]: Android SpeechRecognizer turn-by-turn text pipeline.
  */
-enum class LiveCaptureMode { ROOM_AUDIO, SPEECH_RECOGNIZER }
+enum class LiveCaptureMode { LOCAL_SHERPA_ASR, ROOM_AUDIO, SPEECH_RECOGNIZER }
 
 enum class TranslationOrigin {
     ONLINE,
@@ -63,6 +64,15 @@ sealed interface CloudTranslationResult {
     data class Success(val translatedText: String) : CloudTranslationResult
     data object Timeout : CloudTranslationResult
     data class Failure(val message: String) : CloudTranslationResult
+}
+
+sealed interface CloudAutoTextResult {
+    data class Success(
+        val sourceLanguage: Language,
+        val translatedText: String,
+    ) : CloudAutoTextResult
+    data object Timeout : CloudAutoTextResult
+    data class Failure(val message: String) : CloudAutoTextResult
 }
 
 data class SpeakerProfile(
@@ -101,4 +111,7 @@ data class TranslationResult(
     val offlineFallbackReason: String? = null,
     val speakerName: String = direction.source.label,
     val speakerId: String? = null,
+    val entryId: Long = 0L,
+    val timestampMs: Long = 0L,
+    val isPendingTranslation: Boolean = false,
 )

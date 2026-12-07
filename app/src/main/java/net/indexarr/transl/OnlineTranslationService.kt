@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -296,6 +297,46 @@ class OpenAiCompatibleTranslationService(
         return translateWithSettings("Hallo", TranslationDirection(Language.GERMAN, Language.ENGLISH), effective)
     }
 
+    override suspend fun translateAutoText(
+        text: String,
+        suggestedSourceLanguage: Language,
+        recentContext: List<TranslationResult>,
+    ): CloudAutoTextResult {
+        val loaded = settingsStore.load()
+        val effective = if (baseUrlOverride != null) loaded.copy(baseUrl = baseUrlOverride) else loaded
+        if (!effective.hasValidBaseUrl) {
+            return CloudAutoTextResult.Failure("Online translation needs a valid http(s) API base URL")
+        }
+        if (effective.apiKey.isBlank() || effective.model.isBlank()) {
+            return CloudAutoTextResult.Failure("Online translation needs an API key and model")
+        }
+        val normalizedBase = effective.normalizedBaseUrl
+        val isOpenRouter = normalizedBase.contains("openrouter.ai", ignoreCase = true)
+        val headers = requestHeaders(normalizedBase, effective.apiKey)
+        val url = "$normalizedBase/chat/completions"
+
+        return try {
+            val response = postWithResilience(url, headers, isOpenRouter) { allowDisableReasoning ->
+                buildAutoTextRequestBody(
+                    model = effective.model.trim(),
+                    text = text,
+                    suggestedSourceLanguage = suggestedSourceLanguage,
+                    recentContext = recentContext,
+                    disableOpenRouterReasoning = isOpenRouter && allowDisableReasoning,
+                )
+            }
+            response.toAutoTextResult(suggestedSourceLanguage)
+        } catch (_: SocketTimeoutException) {
+            CloudAutoTextResult.Timeout
+        } catch (_: java.net.SocketException) {
+            CloudAutoTextResult.Failure("Online translation is unavailable")
+        } catch (_: java.net.UnknownHostException) {
+            CloudAutoTextResult.Failure("Online translation is unavailable")
+        } catch (_: Exception) {
+            CloudAutoTextResult.Failure("Online translation failed")
+        }
+    }
+
     override suspend fun translateAudio(
         audioWav: ByteArray,
         knownSpeakers: List<SpeakerProfile>,
@@ -319,20 +360,19 @@ class OpenAiCompatibleTranslationService(
         }
 
         val normalizedBase = effective.normalizedBaseUrl
-        val body = buildAudioRequestBody(
-            model = effective.model.trim(),
-            audioWav = audioWav,
-            knownSpeakers = knownSpeakers,
-            recentContext = recentContext,
-            disableOpenRouterReasoning = normalizedBase.contains("openrouter.ai", ignoreCase = true),
-        )
+        val isOpenRouter = normalizedBase.contains("openrouter.ai", ignoreCase = true)
         val headers = requestHeaders(normalizedBase, effective.apiKey)
+        val url = "$normalizedBase/chat/completions"
         return try {
-            val response = transport.post(
-                url = "$normalizedBase/chat/completions",
-                headers = headers,
-                body = body,
-            )
+            val response = postWithResilience(url, headers, isOpenRouter) { allowDisableReasoning ->
+                buildAudioRequestBody(
+                    model = effective.model.trim(),
+                    audioWav = audioWav,
+                    knownSpeakers = knownSpeakers,
+                    recentContext = recentContext,
+                    disableOpenRouterReasoning = isOpenRouter && allowDisableReasoning,
+                )
+            }
             response.toAudioTranslationResult(knownSpeakers)
         } catch (_: SocketTimeoutException) {
             CloudAudioTranslationResult.Timeout
@@ -358,19 +398,18 @@ class OpenAiCompatibleTranslationService(
         }
 
         val normalizedBase = settings.normalizedBaseUrl
-        val body = buildTextRequestBody(
-            model = settings.model.trim(),
-            text = text,
-            direction = direction,
-            disableOpenRouterReasoning = normalizedBase.contains("openrouter.ai", ignoreCase = true),
-        )
+        val isOpenRouter = normalizedBase.contains("openrouter.ai", ignoreCase = true)
         val headers = requestHeaders(normalizedBase, settings.apiKey)
+        val url = "$normalizedBase/chat/completions"
         return try {
-            val response = transport.post(
-                url = "$normalizedBase/chat/completions",
-                headers = headers,
-                body = body,
-            )
+            val response = postWithResilience(url, headers, isOpenRouter) { allowDisableReasoning ->
+                buildTextRequestBody(
+                    model = settings.model.trim(),
+                    text = text,
+                    direction = direction,
+                    disableOpenRouterReasoning = isOpenRouter && allowDisableReasoning,
+                )
+            }
             response.toTranslationResult()
         } catch (_: SocketTimeoutException) {
             CloudTranslationResult.Timeout
@@ -381,6 +420,34 @@ class OpenAiCompatibleTranslationService(
         } catch (_: Exception) {
             CloudTranslationResult.Failure("Online translation failed")
         }
+    }
+
+    /**
+     * Posts the request and handles two recoverable OpenRouter edge cases cleanly:
+     * 1. HTTP 400 when a user-chosen model mandates reasoning -> retry once without `reasoning`.
+     * 2. HTTP 402 `in_flight_budget_exhausted` or HTTP 429 -> wait 450 ms for in-flight requests to settle and retry once.
+     */
+    private suspend fun postWithResilience(
+        url: String,
+        headers: Map<String, String>,
+        isOpenRouter: Boolean,
+        buildBody: (allowDisableReasoning: Boolean) -> String,
+    ): HttpResponse {
+        val first = transport.post(url = url, headers = headers, body = buildBody(true))
+        if (first.statusCode in 200..299) return first
+        if (isOpenRouter && first.statusCode == 400 &&
+            first.body.contains("reasoning", ignoreCase = true) &&
+            first.body.contains("mandatory", ignoreCase = true)
+        ) {
+            return transport.post(url = url, headers = headers, body = buildBody(false))
+        }
+        if (first.statusCode == 429 ||
+            (first.statusCode == 402 && first.body.contains("in_flight", ignoreCase = true))
+        ) {
+            delay(TRANSIENT_RETRY_DELAY_MS)
+            return transport.post(url = url, headers = headers, body = buildBody(true))
+        }
+        return first
     }
 
     private fun requestHeaders(normalizedBase: String, apiKey: String): Map<String, String> = buildMap {
@@ -404,6 +471,38 @@ class OpenAiCompatibleTranslationService(
             apiError != null -> CloudTranslationResult.Failure("Online translation error: $apiError")
             else -> CloudTranslationResult.Failure("Online translation returned no text")
         }
+    }
+
+    private fun HttpResponse.toAutoTextResult(fallbackSourceLanguage: Language): CloudAutoTextResult {
+        val apiError = extractErrorMessage(body)
+        if (statusCode !in 200..299) {
+            val detail = apiError?.let { ": $it" }.orEmpty()
+            return CloudAutoTextResult.Failure("Online translation returned HTTP $statusCode$detail")
+        }
+        val content = extractChoiceContent(body)?.trim()
+        if (content.isNullOrEmpty()) {
+            return if (apiError != null) {
+                CloudAutoTextResult.Failure("Online translation error: $apiError")
+            } else {
+                CloudAutoTextResult.Failure("Online translation returned no text")
+            }
+        }
+        val jsonObj = extractJsonObject(content)?.let { runCatching { JSONObject(it) }.getOrNull() }
+        if (jsonObj != null) {
+            val translated = firstNonBlank(
+                jsonObj.optCleanString("translated_text"),
+                jsonObj.optCleanString("translation"),
+                jsonObj.optCleanString("t"),
+            )
+            val sourceLang = Language.fromCode(
+                jsonObj.optCleanString("source_language").ifBlank { jsonObj.optCleanString("src_lang") },
+            ) ?: fallbackSourceLanguage
+            if (!translated.isNullOrEmpty()) {
+                return CloudAutoTextResult.Success(sourceLang, translated)
+            }
+        }
+        // Tolerant fallback if a custom model returns plain translated text instead of JSON.
+        return CloudAutoTextResult.Success(fallbackSourceLanguage, content)
     }
 
     private fun HttpResponse.toAudioTranslationResult(
@@ -456,6 +555,45 @@ class OpenAiCompatibleTranslationService(
         Return ONLY compact JSON: {"segments":[{"speaker_id":"speaker_1","speaker_label":"Speaker 1","voice_summary":"","source_language":"de","source_text":"...","translated_text":"..."}]}
     """.trimIndent()
 
+    private fun autoTextSystemPrompt() = """
+        Live German ↔ English conversation translator.
+        Detect whether the user's utterance is German ("de") or English ("en") and translate it naturally and idiomatically into the other language.
+        Preserve meaning, names, tone, and uncertainty. Never explain or answer as a question.
+        Return ONLY compact JSON: {"source_language":"de","translated_text":"..."}
+    """.trimIndent()
+
+    private fun buildAutoTextRequestBody(
+        model: String,
+        text: String,
+        suggestedSourceLanguage: Language,
+        recentContext: List<TranslationResult>,
+        disableOpenRouterReasoning: Boolean = false,
+    ): String {
+        val userPrompt = buildString {
+            if (recentContext.isNotEmpty()) {
+                appendLine("Recent context:")
+                for (turn in recentContext.takeLast(4)) {
+                    appendLine("- [${turn.speakerName}] \"${turn.sourceText}\" => \"${turn.translatedText}\"")
+                }
+            }
+            append("Translate (likely ${suggestedSourceLanguage.code}): $text")
+        }
+        val root = JSONObject()
+            .put("model", model)
+            .put("temperature", 0.1)
+            .put("max_tokens", AUTO_TEXT_MAX_TOKENS)
+            .put(
+                "messages",
+                JSONArray()
+                    .put(JSONObject().put("role", "system").put("content", autoTextSystemPrompt()))
+                    .put(JSONObject().put("role", "user").put("content", userPrompt)),
+            )
+        if (disableOpenRouterReasoning) {
+            root.put("reasoning", JSONObject().put("enabled", false))
+        }
+        return root.toString()
+    }
+
     private fun buildTextRequestBody(
         model: String,
         text: String,
@@ -465,6 +603,7 @@ class OpenAiCompatibleTranslationService(
         val root = JSONObject()
             .put("model", model)
             .put("temperature", 0.2)
+            .put("max_tokens", DEFAULT_MAX_TOKENS)
             .put(
                 "messages",
                 JSONArray()
@@ -519,6 +658,7 @@ class OpenAiCompatibleTranslationService(
         val root = JSONObject()
             .put("model", model)
             .put("temperature", 0.1)
+            .put("max_tokens", DEFAULT_MAX_TOKENS)
             .put(
                 "messages",
                 JSONArray()
@@ -666,6 +806,9 @@ class OpenAiCompatibleTranslationService(
 
     companion object {
         val DEFAULT_BASE_URL: String = OnlineTranslationSettings.DEFAULT_BASE_URL
-        private const val MAX_CONTEXT_TURNS = 6
+        private const val MAX_CONTEXT_TURNS = 4
+        private const val DEFAULT_MAX_TOKENS = 512
+        private const val AUTO_TEXT_MAX_TOKENS = 256
+        private const val TRANSIENT_RETRY_DELAY_MS = 450L
     }
 }
