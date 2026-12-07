@@ -160,4 +160,19 @@ class SherpaPipelineLogicTest {
         assertEquals("Ich glaube morgen früh", TranscriptStitcher.joinText("Ich glaube...", "morgen früh"))
         assertEquals("Hallo Welt.", TranscriptStitcher.joinText("Hallo", "Welt."))
     }
+
+    @Test
+    fun speakerPaletteAssignsDistinctColorsForSpeakers1Through8() {
+        val speakerIds = (1..SPEAKER_PALETTE_SIZE).map { "speaker_$it" }
+        val indexMap = speakerIds.mapIndexed { idx, id -> id to idx }.toMap()
+
+        val assigned = speakerIds.map { speakerPaletteIndex(it, indexMap) }
+        assertEquals((0 until SPEAKER_PALETTE_SIZE).toList(), assigned)
+        assertEquals(SPEAKER_PALETTE_SIZE, assigned.toSet().size)
+
+        // Even before speakerIndexById is populated, speaker_1 and speaker_3 get distinct indices
+        val fallback1 = speakerPaletteIndex("speaker_1", emptyMap())
+        val fallback3 = speakerPaletteIndex("speaker_3", emptyMap())
+        assertTrue(fallback1 != fallback3)
+    }
 }

@@ -1,30 +1,42 @@
 package net.indexarr.transl
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -35,6 +47,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -48,14 +61,17 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -68,10 +84,23 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
     val microphonePressed by microphoneInteraction.collectIsPressedAsState()
     var wasMicrophonePressed by remember { mutableStateOf(false) }
     var renamingSpeaker by remember { mutableStateOf<SpeakerProfile?>(null) }
+    var liveControlsExpanded by remember { mutableStateOf(false) }
+    var composerExpanded by remember { mutableStateOf(false) }
+    val darkTheme = isSystemInDarkTheme()
+    val speakerIndexById = remember(viewModel.speakers) {
+        viewModel.speakers.mapIndexed { idx, sp -> sp.id to idx }.toMap()
+    }
 
     DisposableEffect(view, viewModel.liveMode) {
         view.keepScreenOn = viewModel.liveMode
         onDispose { view.keepScreenOn = false }
+    }
+
+    LaunchedEffect(viewModel.liveMode) {
+        if (viewModel.liveMode) {
+            liveControlsExpanded = false
+            composerExpanded = false
+        }
     }
 
     LaunchedEffect(microphonePressed, viewModel.liveMode) {
@@ -84,32 +113,61 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
         }
         wasMicrophonePressed = microphonePressed
     }
-    LaunchedEffect(viewModel.history.size) {
+    LaunchedEffect(viewModel.history.size, viewModel.history.lastOrNull()?.sourceText?.length) {
         if (viewModel.history.isNotEmpty()) listState.animateScrollToItem(viewModel.history.lastIndex)
     }
 
     Column(Modifier.fillMaxSize()) {
         TopAppBar(
             title = { Text("Transl") },
-            actions = { TextButton(onClick = viewModel::openSettings) { Text("Settings") } },
+            actions = {
+                if (viewModel.history.isNotEmpty()) {
+                    TextButton(onClick = viewModel::clearConversation) { Text("Clear") }
+                }
+                TextButton(onClick = viewModel::openSettings) { Text("Settings") }
+            },
         )
 
-        ConversationControls(
-            viewModel = viewModel,
-            onStartLive = {
-                viewModel.startLiveMode(
-                    onTranscript = { scope.launch { viewModel.translateLiveTranscript() } },
-                    onAudioClip = { clip -> scope.launch { viewModel.translateLiveAudioClip(clip) } },
-                    onSpeechSegment = { entryId, segment ->
-                        scope.launch { viewModel.translateLiveSpeechSegment(entryId, segment) }
-                    },
-                )
-            },
-            onDownloadLocalModel = {
-                scope.launch { viewModel.downloadLocalSpeechModel() }
-            },
-            onSpeakerClick = { speaker -> renamingSpeaker = speaker },
-        )
+        AnimatedVisibility(
+            visible = viewModel.liveMode,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            CompactLiveBar(
+                viewModel = viewModel,
+                expanded = liveControlsExpanded,
+                speakerIndexById = speakerIndexById,
+                darkTheme = darkTheme,
+                onToggleExpanded = { liveControlsExpanded = !liveControlsExpanded },
+                onStopLive = viewModel::stopLiveMode,
+                onSpeakerClick = { speaker -> renamingSpeaker = speaker },
+            )
+        }
+
+        AnimatedVisibility(
+            visible = !viewModel.liveMode,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            ConversationControls(
+                viewModel = viewModel,
+                speakerIndexById = speakerIndexById,
+                darkTheme = darkTheme,
+                onStartLive = {
+                    viewModel.startLiveMode(
+                        onTranscript = { scope.launch { viewModel.translateLiveTranscript() } },
+                        onAudioClip = { clip -> scope.launch { viewModel.translateLiveAudioClip(clip) } },
+                        onSpeechSegment = { entryId, segment ->
+                            scope.launch { viewModel.translateLiveSpeechSegment(entryId, segment) }
+                        },
+                    )
+                },
+                onDownloadLocalModel = {
+                    scope.launch { viewModel.downloadLocalSpeechModel() }
+                },
+                onSpeakerClick = { speaker -> renamingSpeaker = speaker },
+            )
+        }
 
         if (viewModel.history.isEmpty()) {
             EmptyConversation(
@@ -119,16 +177,13 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
                 modifier = Modifier.weight(1f),
             )
         } else {
-            val speakerIndexById = remember(viewModel.speakers) {
-                viewModel.speakers.mapIndexed { idx, sp -> sp.id to idx }.toMap()
-            }
             LazyColumn(
                 state = listState,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(horizontal = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 item { Spacer(Modifier.height(2.dp)) }
                 items(viewModel.history) { entry ->
@@ -137,18 +192,21 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
                     }
                     ConversationTurn(
                         entry = entry,
-                        speakerIndex = entry.speakerId?.let { speakerIndexById[it] } ?: 0,
+                        speakerColorIndex = entry.speakerId?.let { speakerPaletteIndex(it, speakerIndexById) },
+                        darkTheme = darkTheme,
                         onSpeak = { viewModel.speakTranslation(entry) },
                         onCopy = { clipboard.setText(AnnotatedString(entry.translatedText)) },
                         onRenameSpeaker = linkedSpeaker?.let { sp -> { renamingSpeaker = sp } },
                     )
                 }
-                item { Spacer(Modifier.height(4.dp)) }
+                item { Spacer(Modifier.height(6.dp)) }
             }
         }
 
         Composer(
             viewModel = viewModel,
+            expanded = composerExpanded,
+            onToggleExpanded = { composerExpanded = !composerExpanded },
             microphoneInteraction = microphoneInteraction,
             onTranslate = { scope.launch { viewModel.translateDraft() } },
         )
@@ -180,35 +238,228 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun CompactLiveBar(
+    viewModel: TranslatorViewModel,
+    expanded: Boolean,
+    speakerIndexById: Map<String, Int>,
+    darkTheme: Boolean,
+    onToggleExpanded: () -> Unit,
+    onStopLive: () -> Unit,
+    onSpeakerClick: (SpeakerProfile) -> Unit,
+) {
+    val activeProvider = TranslationProviderPreset.matching(viewModel.onlineSettings.baseUrl)
+    val inRoomPipeline = viewModel.activeLiveCaptureMode == LiveCaptureMode.LOCAL_SHERPA_ASR ||
+        viewModel.activeLiveCaptureMode == LiveCaptureMode.ROOM_AUDIO
+    val isLocalSherpa = viewModel.activeLiveCaptureMode == LiveCaptureMode.LOCAL_SHERPA_ASR
+
+    val metricsSuffix = buildString {
+        if (viewModel.pendingAudioClips > 0) {
+            append(" · ${viewModel.pendingAudioClips} pending")
+        }
+        if (isLocalSherpa) {
+            viewModel.lastAsrLatencyMs?.let { append(" · ASR ${it}ms") }
+            viewModel.lastClipLatencyMs?.let { append(" · API ${it}ms") }
+        } else {
+            viewModel.lastClipLatencyMs?.let { append(" · ${it}ms") }
+        }
+    }
+    val statusLabel = if (inRoomPipeline) {
+        when {
+            viewModel.state == ConversationState.Speaking -> "Speaking…$metricsSuffix"
+            viewModel.roomSpeechDetected -> "Hearing speech…$metricsSuffix"
+            viewModel.state == ConversationState.Translating -> "Translating…$metricsSuffix"
+            isLocalSherpa -> "Listening (local)$metricsSuffix"
+            else -> "Listening (room)$metricsSuffix"
+        }
+    } else {
+        viewModel.state.statusText(true)
+    }
+    val dotColor = when {
+        viewModel.roomSpeechDetected -> MaterialTheme.colorScheme.error
+        viewModel.state == ConversationState.Speaking || viewModel.state == ConversationState.Translating ->
+            MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.primary
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        tonalElevation = 2.dp,
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    Modifier
+                        .size(8.dp)
+                        .background(dotColor, CircleShape),
+                )
+                Text(
+                    statusLabel,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                TextButton(
+                    onClick = onToggleExpanded,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.heightIn(min = 32.dp),
+                ) {
+                    Text(if (expanded) "Hide ▴" else "Controls ▾", style = MaterialTheme.typography.labelMedium)
+                }
+                Button(
+                    onClick = onStopLive,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier.heightIn(min = 32.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                ) {
+                    Text("Stop", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            if (inRoomPipeline) {
+                LinearProgressIndicator(
+                    progress = { viewModel.roomAudioLevel.coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp),
+                )
+            } else if (viewModel.draft.isNotBlank()) {
+                Text(
+                    viewModel.draft,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            viewModel.lastLiveNotice?.let { notice ->
+                Text(
+                    notice,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilterChip(
+                            selected = viewModel.mode == ProcessingMode.CLOUD_PREFERRED,
+                            onClick = viewModel::toggleMode,
+                            label = {
+                                Text(
+                                    if (viewModel.mode == ProcessingMode.CLOUD_PREFERRED) {
+                                        "Online · ${activeProvider.label}"
+                                    } else {
+                                        "Offline only"
+                                    },
+                                )
+                            },
+                        )
+                        FilterChip(
+                            selected = viewModel.onlineSettings.autoSpeak,
+                            onClick = viewModel::toggleAutoSpeak,
+                            label = { Text("Auto voice") },
+                        )
+                    }
+                    if (viewModel.speakers.isNotEmpty()) {
+                        SpeakerChipRow(
+                            speakers = viewModel.speakers,
+                            speakerIndexById = speakerIndexById,
+                            darkTheme = darkTheme,
+                            onSpeakerClick = onSpeakerClick,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SpeakerChipRow(
+    speakers: List<SpeakerProfile>,
+    speakerIndexById: Map<String, Int>,
+    darkTheme: Boolean,
+    onSpeakerClick: (SpeakerProfile) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            "Speakers (tap to rename)",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            speakers.forEach { speaker ->
+                val colorStyle = speakerColorStyle(speakerPaletteIndex(speaker.id, speakerIndexById), darkTheme)
+                AssistChip(
+                    onClick = { onSpeakerClick(speaker) },
+                    leadingIcon = {
+                        Box(
+                            Modifier
+                                .size(8.dp)
+                                .background(colorStyle.accent, CircleShape),
+                        )
+                    },
+                    label = {
+                        val langBadge = speaker.primaryLanguage?.code?.uppercase()?.let { " · $it" }.orEmpty()
+                        Text("${speaker.displayName}$langBadge")
+                    },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun ConversationControls(
     viewModel: TranslatorViewModel,
+    speakerIndexById: Map<String, Int>,
+    darkTheme: Boolean,
     onStartLive: () -> Unit,
     onDownloadLocalModel: () -> Unit,
     onSpeakerClick: (SpeakerProfile) -> Unit,
 ) {
     val activeProvider = TranslationProviderPreset.matching(viewModel.onlineSettings.baseUrl)
-    val inLocalSherpaLive = viewModel.liveMode && viewModel.activeLiveCaptureMode == LiveCaptureMode.LOCAL_SHERPA_ASR
-    val inRoomAudioLive = viewModel.liveMode && viewModel.activeLiveCaptureMode == LiveCaptureMode.ROOM_AUDIO
-    val inContinuousRoom = inLocalSherpaLive || inRoomAudioLive
     val localSherpaReady = viewModel.isLocalSherpaLiveAvailable
     val roomAudioReady = viewModel.isNativeAudioLiveAvailable
 
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(
                         when {
-                            inLocalSherpaLive || localSherpaReady -> "Fast local room mode"
-                            inRoomAudioLive || roomAudioReady -> "Multi-speaker room"
+                            localSherpaReady -> "Fast local room mode"
+                            roomAudioReady -> "Multi-speaker room"
                             else -> viewModel.currentSpeakerName()
                         },
                         style = MaterialTheme.typography.titleMedium,
@@ -216,9 +467,9 @@ private fun ConversationControls(
                     )
                     Text(
                         when {
-                            inLocalSherpaLive || localSherpaReady ->
+                            localSherpaReady ->
                                 "Silero VAD + Parakeet DE ↔ EN · neural speakers"
-                            inRoomAudioLive || roomAudioReady ->
+                            roomAudioReady ->
                                 "Auto DE ↔ EN · silent room mic"
                             else ->
                                 "${viewModel.direction.source.label} → ${viewModel.direction.target.label}"
@@ -226,20 +477,18 @@ private fun ConversationControls(
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                if (!inContinuousRoom) {
-                    OutlinedButton(
-                        onClick = viewModel::reverseDirection,
-                        enabled = viewModel.state != ConversationState.Translating &&
-                            viewModel.state != ConversationState.Speaking,
-                    ) {
-                        Text(
-                            if (localSherpaReady || roomAudioReady) {
-                                "${viewModel.direction.source.code.uppercase()} → ${viewModel.direction.target.code.uppercase()}"
-                            } else {
-                                "Swap speaker"
-                            },
-                        )
-                    }
+                OutlinedButton(
+                    onClick = viewModel::reverseDirection,
+                    enabled = viewModel.state != ConversationState.Translating &&
+                        viewModel.state != ConversationState.Speaking,
+                ) {
+                    Text(
+                        if (localSherpaReady || roomAudioReady) {
+                            "${viewModel.direction.source.code.uppercase()} → ${viewModel.direction.target.code.uppercase()}"
+                        } else {
+                            "Swap speaker"
+                        },
+                    )
                 }
             }
             Row(
@@ -286,7 +535,6 @@ private fun ConversationControls(
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         OutlinedButton(
                             onClick = onDownloadLocalModel,
-                            enabled = !viewModel.liveMode,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text("Download fast on-device speech model (~464 MB)")
@@ -308,33 +556,18 @@ private fun ConversationControls(
                 }
             }
             if (viewModel.speakers.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        "Speakers (tap to rename)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        viewModel.speakers.forEach { speaker ->
-                            AssistChip(
-                                onClick = { onSpeakerClick(speaker) },
-                                label = {
-                                    val langBadge = speaker.primaryLanguage?.code?.uppercase()?.let { " · $it" }.orEmpty()
-                                    Text("${speaker.displayName}$langBadge")
-                                },
-                            )
-                        }
-                    }
-                }
+                SpeakerChipRow(
+                    speakers = viewModel.speakers,
+                    speakerIndexById = speakerIndexById,
+                    darkTheme = darkTheme,
+                    onSpeakerClick = onSpeakerClick,
+                )
             }
             Button(
-                onClick = if (viewModel.liveMode) viewModel::stopLiveMode else onStartLive,
+                onClick = onStartLive,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(if (viewModel.liveMode) "Stop live conversation" else "Start live conversation")
+                Text("Start live conversation")
             }
             if (viewModel.mode == ProcessingMode.CLOUD_PREFERRED && !viewModel.onlineSettings.isComplete) {
                 Text(
@@ -384,37 +617,54 @@ private fun EmptyConversation(
 @Composable
 private fun ConversationTurn(
     entry: TranslationResult,
-    speakerIndex: Int,
+    speakerColorIndex: Int?,
+    darkTheme: Boolean,
     onSpeak: () -> Unit,
     onCopy: () -> Unit,
     onRenameSpeaker: (() -> Unit)? = null,
 ) {
     val alignRight = entry.direction.source == Language.ENGLISH
-    val containerColor = when {
-        alignRight -> MaterialTheme.colorScheme.secondaryContainer
-        entry.speakerId != null && speakerIndex % 2 == 1 -> MaterialTheme.colorScheme.tertiaryContainer
-        else -> MaterialTheme.colorScheme.primaryContainer
+    val speakerStyle = speakerColorIndex?.let { speakerColorStyle(it, darkTheme) }
+    val containerColor = speakerStyle?.container ?: if (alignRight) {
+        MaterialTheme.colorScheme.secondaryContainer
+    } else {
+        MaterialTheme.colorScheme.primaryContainer
     }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (alignRight) Arrangement.End else Arrangement.Start,
     ) {
         Card(
-            modifier = Modifier.widthIn(max = 560.dp).fillMaxWidth(0.9f),
-            colors = CardDefaults.cardColors(containerColor = containerColor),
+            modifier = Modifier.widthIn(max = 560.dp).fillMaxWidth(0.92f),
+            colors = CardDefaults.cardColors(
+                containerColor = containerColor,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+            ),
         ) {
-            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Column(Modifier.padding(horizontal = 11.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 val headerModifier = if (onRenameSpeaker != null) {
                     Modifier.clickable(onClick = onRenameSpeaker)
                 } else {
                     Modifier
                 }
-                Text(
-                    "${entry.speakerName} · ${entry.direction.source.label} → ${entry.direction.target.label}",
+                Row(
                     modifier = headerModifier,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (speakerStyle != null) {
+                        Box(
+                            Modifier
+                                .size(8.dp)
+                                .background(speakerStyle.accent, CircleShape),
+                        )
+                    }
+                    Text(
+                        "${entry.speakerName} · ${entry.direction.source.label} → ${entry.direction.target.label}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
                 Text(entry.sourceText, style = MaterialTheme.typography.bodyMedium)
                 HorizontalDivider()
                 if (entry.isPendingTranslation) {
@@ -436,15 +686,21 @@ private fun ConversationTurn(
                         },
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     TextButton(
                         onClick = onSpeak,
                         enabled = !entry.isPendingTranslation && entry.translatedText.isNotBlank(),
-                    ) { Text("Speak") }
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.heightIn(min = 28.dp),
+                    ) { Text("Speak", style = MaterialTheme.typography.labelMedium) }
                     TextButton(
                         onClick = onCopy,
                         enabled = !entry.isPendingTranslation && entry.translatedText.isNotBlank(),
-                    ) { Text("Copy") }
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.heightIn(min = 28.dp),
+                    ) { Text("Copy", style = MaterialTheme.typography.labelMedium) }
                 }
             }
         }
@@ -454,117 +710,108 @@ private fun ConversationTurn(
 @Composable
 private fun Composer(
     viewModel: TranslatorViewModel,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
     microphoneInteraction: MutableInteractionSource,
     onTranslate: () -> Unit,
 ) {
-    Column(
+    if (viewModel.liveMode) {
+        Spacer(Modifier.navigationBarsPadding())
+        return
+    }
+
+    val showInputs = expanded ||
+        viewModel.draft.isNotBlank() ||
+        viewModel.state == ConversationState.Listening ||
+        viewModel.state == ConversationState.Transcribing ||
+        viewModel.state == ConversationState.Translating
+    val status = viewModel.state.statusText(false)
+
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .imePadding()
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .imePadding(),
+        tonalElevation = 1.dp,
     ) {
-        if (viewModel.liveMode) {
-            Card(Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = onToggleExpanded,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.heightIn(min = 32.dp),
                 ) {
-                    val inRoomPipeline = viewModel.activeLiveCaptureMode == LiveCaptureMode.LOCAL_SHERPA_ASR ||
-                        viewModel.activeLiveCaptureMode == LiveCaptureMode.ROOM_AUDIO
-                    if (inRoomPipeline) {
-                        val isLocalSherpa = viewModel.activeLiveCaptureMode == LiveCaptureMode.LOCAL_SHERPA_ASR
-                        val metricsSuffix = buildString {
-                            if (viewModel.pendingAudioClips > 0) {
-                                append(" · ${viewModel.pendingAudioClips} translating")
-                            }
-                            if (viewModel.roomClipsSent > 0) {
-                                append(" · ${viewModel.roomClipsSent} clip")
-                                if (viewModel.roomClipsSent != 1) append("s")
-                            }
-                            if (isLocalSherpa) {
-                                viewModel.lastAsrLatencyMs?.let { ms ->
-                                    append(" · ASR ${ms}ms")
-                                }
-                                viewModel.lastClipLatencyMs?.let { ms ->
-                                    append(" · API ${ms}ms")
-                                }
-                            } else {
-                                viewModel.lastClipLatencyMs?.let { ms ->
-                                    append(" · ${ms}ms")
-                                }
-                            }
-                        }
-                        val statusLabel = when {
-                            viewModel.state == ConversationState.Speaking -> "Speaking translation…$metricsSuffix"
-                            viewModel.roomSpeechDetected -> "Hearing speech…$metricsSuffix"
-                            viewModel.state == ConversationState.Translating ->
-                                if (isLocalSherpa) "Translating…$metricsSuffix" else "Translating room clip…$metricsSuffix"
-                            isLocalSherpa -> "Listening locally (DE ↔ EN)…$metricsSuffix"
-                            else -> "Listening silently to room (DE ↔ EN)…$metricsSuffix"
-                        }
-                        Text(statusLabel, style = MaterialTheme.typography.labelLarge)
-                        LinearProgressIndicator(
-                            progress = { viewModel.roomAudioLevel.coerceIn(0f, 1f) },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        viewModel.lastLiveNotice?.let { notice ->
-                            Text(
-                                notice,
-                                color = MaterialTheme.colorScheme.error,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                    } else {
-                        Text(viewModel.state.statusText(true), style = MaterialTheme.typography.labelLarge)
-                        if (viewModel.draft.isNotBlank()) {
-                            Text(viewModel.draft, style = MaterialTheme.typography.bodyLarge)
-                        }
-                    }
+                    Text(
+                        if (showInputs) "Hide text & hold-to-speak ▾" else "Type or hold to speak ▴",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+                if (status.isNotEmpty() && !showInputs) {
+                    Text(
+                        status,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = 8.dp),
+                        color = if (viewModel.state is ConversationState.Failure) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
-        } else {
-            OutlinedTextField(
-                value = viewModel.draft,
-                onValueChange = viewModel::updateDraft,
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("Say or type the next turn") },
-                minLines = 2,
-                maxLines = 4,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(
-                    onClick = {},
-                    interactionSource = microphoneInteraction,
-                    enabled = viewModel.state != ConversationState.Translating &&
-                        viewModel.state != ConversationState.Speaking,
-                    modifier = Modifier.weight(1f),
-                ) { Text(if (viewModel.state == ConversationState.Listening) "Listening…" else "Hold to speak") }
-                Button(
-                    onClick = onTranslate,
-                    enabled = viewModel.draft.isNotBlank() &&
-                        viewModel.state != ConversationState.Translating &&
-                        viewModel.state != ConversationState.Speaking,
-                    modifier = Modifier.weight(1f),
-                ) { Text("Translate") }
-            }
-            val status = viewModel.state.statusText(false)
-            if (status.isNotEmpty()) {
-                Text(
-                    status,
-                    color = if (viewModel.state is ConversationState.Failure) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-        }
-        if (viewModel.history.isNotEmpty()) {
-            TextButton(onClick = viewModel::clearConversation, modifier = Modifier.align(Alignment.End)) {
-                Text("Clear conversation")
+            AnimatedVisibility(visible = showInputs) {
+                Column(
+                    modifier = Modifier.padding(bottom = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = viewModel.draft,
+                        onValueChange = viewModel::updateDraft,
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Say or type the next turn") },
+                        minLines = 2,
+                        maxLines = 4,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(
+                            onClick = {},
+                            interactionSource = microphoneInteraction,
+                            enabled = viewModel.state != ConversationState.Translating &&
+                                viewModel.state != ConversationState.Speaking,
+                            modifier = Modifier.weight(1f),
+                        ) { Text(if (viewModel.state == ConversationState.Listening) "Listening…" else "Hold to speak") }
+                        Button(
+                            onClick = onTranslate,
+                            enabled = viewModel.draft.isNotBlank() &&
+                                viewModel.state != ConversationState.Translating &&
+                                viewModel.state != ConversationState.Speaking,
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Translate") }
+                    }
+                    if (status.isNotEmpty()) {
+                        Text(
+                            status,
+                            color = if (viewModel.state is ConversationState.Failure) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
             }
         }
     }
@@ -875,4 +1122,51 @@ private fun TranslationOrigin.label(fallbackReason: String?): String = when (thi
     TranslationOrigin.ONLINE -> "Online translation"
     TranslationOrigin.OFFLINE -> "Offline translation"
     TranslationOrigin.OFFLINE_BACKUP -> "Offline backup · ${fallbackReason.orEmpty()}"
+}
+
+internal const val SPEAKER_PALETTE_SIZE = 8
+
+private data class SpeakerColorStyle(
+    val container: Color,
+    val accent: Color,
+)
+
+private val LIGHT_SPEAKER_PALETTE = listOf(
+    SpeakerColorStyle(container = Color(0xFFDCEBFF), accent = Color(0xFF1A66CC)), // 1: Blue
+    SpeakerColorStyle(container = Color(0xFFD5F3EA), accent = Color(0xFF0E7C66)), // 2: Teal
+    SpeakerColorStyle(container = Color(0xFFFDEBD0), accent = Color(0xFFB36200)), // 3: Amber
+    SpeakerColorStyle(container = Color(0xFFEBE0FF), accent = Color(0xFF6B3EC4)), // 4: Lavender
+    SpeakerColorStyle(container = Color(0xFFFCE0E6), accent = Color(0xFFB83254)), // 5: Rose
+    SpeakerColorStyle(container = Color(0xFFE3F2D2), accent = Color(0xFF467A1E)), // 6: Sage
+    SpeakerColorStyle(container = Color(0xFFD4F1F9), accent = Color(0xFF0B7292)), // 7: Cyan
+    SpeakerColorStyle(container = Color(0xFFF7E2D6), accent = Color(0xFFA84C24)), // 8: Terracotta
+)
+
+private val DARK_SPEAKER_PALETTE = listOf(
+    SpeakerColorStyle(container = Color(0xFF1B3350), accent = Color(0xFF7CB4FF)), // 1: Blue
+    SpeakerColorStyle(container = Color(0xFF153B34), accent = Color(0xFF63D9BE)), // 2: Teal
+    SpeakerColorStyle(container = Color(0xFF4A3214), accent = Color(0xFFFFBC6B)), // 3: Amber
+    SpeakerColorStyle(container = Color(0xFF352456), accent = Color(0xFFC5A3FF)), // 4: Lavender
+    SpeakerColorStyle(container = Color(0xFF4D1F2B), accent = Color(0xFFFF8CA6)), // 5: Rose
+    SpeakerColorStyle(container = Color(0xFF283E1A), accent = Color(0xFFA2DB74)), // 6: Sage
+    SpeakerColorStyle(container = Color(0xFF153A46), accent = Color(0xFF6CD6F0)), // 7: Cyan
+    SpeakerColorStyle(container = Color(0xFF4A2B1E), accent = Color(0xFFF7A683)), // 8: Terracotta
+)
+
+private val SPEAKER_TRAILING_DIGITS = Regex("(\\d+)$")
+
+internal fun speakerPaletteIndex(
+    speakerId: String,
+    speakerIndexById: Map<String, Int>,
+    paletteSize: Int = SPEAKER_PALETTE_SIZE,
+): Int {
+    val raw = speakerIndexById[speakerId]
+        ?: SPEAKER_TRAILING_DIGITS.find(speakerId)?.groupValues?.get(1)?.toIntOrNull()?.minus(1)?.coerceAtLeast(0)
+        ?: abs(speakerId.hashCode())
+    return Math.floorMod(raw, paletteSize)
+}
+
+private fun speakerColorStyle(index: Int, darkTheme: Boolean): SpeakerColorStyle {
+    val palette = if (darkTheme) DARK_SPEAKER_PALETTE else LIGHT_SPEAKER_PALETTE
+    return palette[Math.floorMod(index, palette.size)]
 }
