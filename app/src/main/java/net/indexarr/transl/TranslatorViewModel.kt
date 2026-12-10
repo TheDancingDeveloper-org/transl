@@ -17,7 +17,21 @@ class TranslatorViewModel(
     private val onlineSettingsStore: OnlineTranslationSettingsStore? = null,
     private val roomAudioCapture: RoomAudioCapturePort = NoOpRoomAudioCapture,
     private val liveSpeechPipeline: LiveSpeechPipelinePort = NoOpLiveSpeechPipeline,
+    private val micSensitivityStore: MicSensitivityStore? = null,
 ) : ViewModel() {
+    var micSensitivity by mutableStateOf(micSensitivityStore?.load() ?: MicSensitivity.DEFAULT)
+        private set
+
+    init {
+        liveSpeechPipeline.setMicSensitivity(micSensitivity)
+    }
+
+    fun updateMicSensitivity(value: Float) {
+        micSensitivity = MicSensitivity.clamp(value)
+        micSensitivityStore?.save(micSensitivity)
+        liveSpeechPipeline.setMicSensitivity(micSensitivity)
+    }
+
     var direction by mutableStateOf(TranslationDirection())
         private set
     var mode by mutableStateOf(ProcessingMode.CLOUD_PREFERRED)

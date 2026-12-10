@@ -66,6 +66,8 @@ interface LiveSpeechPipelinePort {
     fun stop()
     fun renameSpeaker(speakerId: String, newName: String)
     fun resetSpeakers()
+    /** Sets mic sensitivity (0..1, see [MicSensitivity]); applied live while listening. */
+    fun setMicSensitivity(value: Float) = Unit
     fun deleteDownloadedModels() = Unit
     fun destroy() = stop()
 }
@@ -273,6 +275,15 @@ class SherpaLiveRoomEngine(
     @Volatile
     private var resetVadRequested = false
 
+    @Volatile
+    private var micSensitivity = MicSensitivity.DEFAULT
+
+    private var cachedVadThreshold = Float.NaN
+
+    override fun setMicSensitivity(value: Float) {
+        micSensitivity = MicSensitivity.clamp(value)
+    }
+
     private var workerThread: Thread? = null
 
     @Volatile
@@ -310,7 +321,7 @@ class SherpaLiveRoomEngine(
                 return@thread
             }
 
-            val vad: Vad
+            var vad: Vad
             val speakerExtractor: SpeakerEmbeddingExtractor
             val recognizer: OfflineRecognizer
             try {
@@ -391,11 +402,19 @@ class SherpaLiveRoomEngine(
                         resetVadRequested = false
                     }
 
+                    val sensitivity = micSensitivity
+                    if (MicSensitivity.vadThreshold(sensitivity) != cachedVadThreshold) {
+                        runCatching { vad = obtainVad() }
+                    }
+                    val inputGain = MicSensitivity.inputGain(sensitivity)
+                    for (i in 0 until read) {
+                        floatBuf[i] = (shortBuf[i] / 32_768.0f)
+                    }
+                    MicSensitivity.applyGain(floatBuf, read, inputGain)
                     var sumSq = 0.0
                     for (i in 0 until read) {
-                        val s = shortBuf[i].toDouble()
+                        val s = floatBuf[i].toDouble() * 32_768.0
                         sumSq += s * s
-                        floatBuf[i] = (s / 32_768.0).toFloat()
                     }
                     val rms = sqrt(sumSq / read)
                     val level = AdaptiveSpeechSegmenter.normalizedLevel(rms)
@@ -511,11 +530,16 @@ class SherpaLiveRoomEngine(
 
     @Synchronized
     private fun obtainVad(): Vad {
-        cachedVad?.let { return it }
+        val threshold = MicSensitivity.vadThreshold(micSensitivity)
+        cachedVad?.let { existing ->
+            if (threshold == cachedVadThreshold) return existing
+            runCatching { existing.release() }
+            cachedVad = null
+        }
         val config = VadModelConfig(
             sileroVadModelConfig = SileroVadModelConfig(
                 model = SherpaModelManager.SILERO_VAD_ASSET,
-                threshold = 0.5f,
+                threshold = threshold,
                 minSilenceDuration = 0.42f,
                 minSpeechDuration = 0.30f,
                 windowSize = SILERO_WINDOW_SAMPLES,
@@ -525,7 +549,10 @@ class SherpaLiveRoomEngine(
             numThreads = 1,
             provider = "cpu",
         )
-        return Vad(assetManager = appContext.assets, config = config).also { cachedVad = it }
+        return Vad(assetManager = appContext.assets, config = config).also {
+            cachedVad = it
+            cachedVadThreshold = threshold
+        }
     }
 
     @Synchronized

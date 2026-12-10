@@ -47,6 +47,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -226,6 +227,8 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
     if (viewModel.showSettings) {
         OnlineSettingsDialog(
             settings = viewModel.onlineSettings,
+            micSensitivity = viewModel.micSensitivity,
+            onMicSensitivityChange = viewModel::updateMicSensitivity,
             onDismiss = viewModel::closeSettings,
             onSave = viewModel::saveOnlineSettings,
             onTestConnection = { baseUrl, apiKey, model ->
@@ -860,6 +863,8 @@ private fun RenameSpeakerDialog(
 @Composable
 private fun OnlineSettingsDialog(
     settings: OnlineTranslationSettings,
+    micSensitivity: Float,
+    onMicSensitivityChange: (Float) -> Unit,
     onDismiss: () -> Unit,
     onSave: (
         apiKey: String,
@@ -927,6 +932,26 @@ private fun OnlineSettingsDialog(
                     onCheckedChange = { autoSpeak = it },
                     title = "Speak translations automatically",
                     description = "Live mode pauses listening until the phone finishes speaking.",
+                )
+                HorizontalDivider()
+                Text(
+                    "Microphone sensitivity",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "Raise this if quiet or distant conversations are missed; lower it if background noise triggers false captions. Applies immediately.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Slider(
+                    value = micSensitivity,
+                    onValueChange = onMicSensitivityChange,
+                    valueRange = MicSensitivity.MIN..MicSensitivity.MAX,
+                )
+                Text(
+                    "Input boost +${"%.0f".format(20.0 * kotlin.math.log10(MicSensitivity.inputGain(micSensitivity).toDouble()))} dB · speech threshold ${"%.2f".format(MicSensitivity.vadThreshold(micSensitivity))}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 HorizontalDivider()
                 Text(
