@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Cleartext stays off everywhere except tailnet hosts. The homelab Garage S3 API
+  (recording uploads, WI-5561) speaks plain HTTP on winrarhost1:30887; on the tailnet
+  WireGuard already encrypts the link. Use MagicDNS names (winrarhost1 or *.ts.net).
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">winrarhost1</domain>
+        <domain includeSubdomains="true">ts.net</domain>
+    </domain-config>
+</network-security-config>

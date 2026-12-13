@@ -930,6 +930,64 @@ class TranslatorViewModelTest {
         ): CloudAutoTextResult = responses.removeFirst()
     }
 
+    @Test
+    fun localSherpaSegmentIsRecordedWithAudioAndTranslationMetadata() = runTest {
+        val root = java.nio.file.Files.createTempDirectory("transl-vm-rec").toFile()
+        try {
+            val recorder = DiskConversationRecorder(
+                rootDir = root,
+                settingsStore = InMemoryRecordingSettingsStore(RecordingSettings(recordingEnabled = true)),
+                s3Client = ConversationRecordingTest.FakeS3(),
+                ioExecutor = { it.run() },
+            )
+            val sherpa = FakeLiveSpeechPipeline(initialStatus = SherpaModelStatus.Ready)
+            val viewModel = TranslatorViewModel(
+                localEngine = FixedLocalEngine,
+                cloudService = FailedCloudService,
+                liveSpeechPipeline = sherpa,
+                onlineSettingsStore = InMemorySettingsStore(OnlineTranslationSettings(apiKey = "key")),
+                recorder = recorder,
+            )
+            viewModel.onMicrophonePermissionResult(true)
+            var entryId = 0L
+            var dispatched: RoomSpeechSegment? = null
+            viewModel.startLiveMode(onTranscript = {}, onAudioClip = {}, onSpeechSegment = { id, seg ->
+                entryId = id
+                dispatched = seg
+            })
+            assertTrue(recorder.status.value.activeConversationId != null)
+
+            sherpa.emitSegment(
+                RoomSpeechSegment(
+                    transcript = "Guten Abend",
+                    detectedLanguage = Language.GERMAN,
+                    speakerId = "speaker_1",
+                    speakerName = "Speaker 1",
+                    durationMs = 1_500L,
+                    asrLatencyMs = 240L,
+                    speakerEmbeddingLatencyMs = 30L,
+                    timestampMs = 5_000L,
+                    speakersSnapshot = listOf(SpeakerProfile("speaker_1", "Speaker 1")),
+                    audioSamples = FloatArray(1_600) { 0.1f },
+                ),
+            )
+            viewModel.translateLiveSpeechSegment(entryId, requireNotNull(dispatched))
+
+            val item = recorder.queuedItems().single()
+            assertEquals(44 + 1_600 * 2, item.wav.length().toInt())
+            val json = org.json.JSONObject(item.json.readText())
+            assertEquals("LOCAL_SHERPA_ASR", json.getString("capture_mode"))
+            val turn = json.getJSONObject("translation").getJSONArray("turns").getJSONObject(0)
+            assertEquals("local: Guten Abend", turn.getString("translated_text"))
+            assertEquals("OFFLINE_BACKUP", turn.getString("origin"))
+
+            viewModel.stopLiveMode()
+            assertNull(recorder.status.value.activeConversationId)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     private class FakeLiveSpeechPipeline(
         initialStatus: SherpaModelStatus = SherpaModelStatus.NotDownloaded,
     ) : LiveSpeechPipelinePort {

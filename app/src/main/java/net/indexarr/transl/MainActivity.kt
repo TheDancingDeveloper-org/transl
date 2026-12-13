@@ -67,6 +67,7 @@ private class TranslatorViewModelFactory(
             roomAudioCapture = AndroidRoomAudioCapture(),
             liveSpeechPipeline = SherpaLiveRoomEngine(appContext),
             micSensitivityStore = SharedPrefsMicSensitivityStore(appContext),
+            recorder = ConversationRecordingRuntime.get(appContext),
         ) as T
     }
 }

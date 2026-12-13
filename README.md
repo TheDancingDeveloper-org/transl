@@ -70,6 +70,15 @@ The default recognition mode uses Android’s dedicated on-device recognizer. If
 
 If speech recognition still fails, the error message includes the Android cause where the platform exposes it. Typing directly into the transcript box remains a fully supported fallback.
 
+## Conversation recording and upload (tuning data)
+
+Off by default. In **Settings → Conversation recording**, turn on **Record conversations** to save every live utterance for replaying and tuning ASR and translation. Only record people who have agreed to it. The live bar shows **● REC** (and the number of queued items) while a recorded conversation is running.
+
+- **What is saved:** one 16 kHz mono 16-bit WAV per utterance plus a JSON sidecar (`schema: transl.utterance.v1`). The sidecar holds the conversation ID, utterance index, timestamps, capture mode, speaker, the ASR engine, transcript, detected language and latency, every translation turn (languages, text, online/offline origin, fallback reason), the processing mode, model and provider host, mic sensitivity, VAD threshold and input gain, and the app version. In local Parakeet mode the WAV is the VAD segment that went to ASR. In OpenRouter room mode it is the clip that was sent.
+- **Durable queue:** items are written to `filesDir/recordings/queue/` (the WAV first, then the sidecar, each through an atomic rename), so a crash or being offline loses nothing. A sidecar marks the item as complete.
+- **Upload:** turn on **Upload to S3 storage**. A background loop PUTs `<prefix><conversation-id>/<nnnnn>.wav` and then `.json` with AWS SigV4 signing (no SDK). After a failure it retries with exponential backoff (15 s doubling to 15 min); it also retries every minute and right after a new recording or **Upload now**. An item counts as uploaded once both objects are confirmed. It is then deleted, or moved to `recordings/uploaded/` when **Delete from phone after upload** is off. **Delete local data** removes all recordings and resets these settings.
+- **Defaults** match the homelab Garage (ops `apps/garage`): endpoint `http://winrarhost1:30887` (NodePort on winrarhost1, reached over Tailscale), region `garage`, bucket `transl-recordings`, prefix `conversations/`, path-style addressing. Cleartext HTTP is allowed only for `winrarhost1` and `*.ts.net` (see `res/xml/network_security_config.xml`), because WireGuard already encrypts tailnet traffic. Use the MagicDNS name, not the tailnet IP. The secret key is stored encrypted with an Android Keystore key.
+
 ## Build
 
 ```bash

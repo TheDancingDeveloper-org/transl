@@ -4,6 +4,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
+import java.net.URI
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -18,7 +20,23 @@ class TranslatorViewModel(
     private val roomAudioCapture: RoomAudioCapturePort = NoOpRoomAudioCapture,
     private val liveSpeechPipeline: LiveSpeechPipelinePort = NoOpLiveSpeechPipeline,
     private val micSensitivityStore: MicSensitivityStore? = null,
+    private val recorder: ConversationRecorderPort = NoOpConversationRecorder,
 ) : ViewModel() {
+    /** Recording + upload queue state for the settings panel and the live-bar indicator. */
+    val recordingStatus: StateFlow<RecordingStatus> get() = recorder.status
+    var recordingSettings by mutableStateOf(recorder.settings)
+        private set
+
+    fun saveRecordingSettings(settings: RecordingSettings) {
+        recorder.updateSettings(settings)
+        recordingSettings = recorder.settings
+        if (liveMode && settings.recordingEnabled && recorder.status.value.activeConversationId == null) {
+            recorder.beginConversation()
+        }
+    }
+
+    fun uploadRecordingsNow() = recorder.requestUpload()
+
     var micSensitivity by mutableStateOf(micSensitivityStore?.load() ?: MicSensitivity.DEFAULT)
         private set
 
@@ -198,6 +216,9 @@ class TranslatorViewModel(
     fun deleteLocalData() {
         stopLiveMode()
         onlineSettingsStore?.clear()
+        recorder.deleteLocalRecordings()
+        recorder.updateSettings(RecordingSettings())
+        recordingSettings = recorder.settings
         liveSpeechPipeline.deleteDownloadedModels()
         sherpaModelStatus = liveSpeechPipeline.modelStatus()
         onlineSettings = onlineSettingsStore?.load() ?: OnlineTranslationSettings("")
@@ -270,6 +291,7 @@ class TranslatorViewModel(
         }
         stopSpeaking()
         liveMode = true
+        recorder.beginConversation()
         consecutiveRecoveries = 0
         lastLiveNotice = null
         draft = ""
@@ -299,6 +321,7 @@ class TranslatorViewModel(
     }
 
     fun stopLiveMode() {
+        if (liveMode) recorder.endConversation()
         liveMode = false
         activeLiveCaptureMode = null
         onLiveTranscript = null
@@ -414,6 +437,7 @@ class TranslatorViewModel(
             offlineSegmentFallback(segment, dir, err.message ?: "Translation failed")
         }
         val elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
+        recordSherpaUtterance(segment, resolvedResult, elapsedMs)
 
         audioCommitMutex.withLock {
             pendingAudioClips = (pendingAudioClips - 1).coerceAtLeast(0)
@@ -485,6 +509,110 @@ class TranslatorViewModel(
             }
         }
     }
+
+    private fun recordSherpaUtterance(segment: RoomSpeechSegment, translated: TranslationResult, latencyMs: Long) {
+        if (!recorder.settings.recordingEnabled) return
+        val samples = segment.audioSamples ?: return
+        recorder.recordUtterance(
+            wav = floatSamplesToWav(samples, segment.sampleRateHz),
+            metadata = baseUtteranceMetadata(
+                captureMode = LiveCaptureMode.LOCAL_SHERPA_ASR.name,
+                segmentTimestampMs = segment.timestampMs,
+                durationMs = segment.durationMs,
+                sampleRateHz = segment.sampleRateHz,
+                translationLatencyMs = latencyMs,
+            ).copy(
+                speakerId = segment.speakerId,
+                speakerName = speakers.firstOrNull { it.id == segment.speakerId }?.displayName ?: segment.speakerName,
+                asrEngine = LOCAL_ASR_ENGINE,
+                asrTranscript = segment.transcript,
+                asrDetectedLanguage = segment.detectedLanguage.name,
+                asrLatencyMs = segment.asrLatencyMs,
+                speakerEmbeddingLatencyMs = segment.speakerEmbeddingLatencyMs,
+                translationModel = if (translated.origin == TranslationOrigin.ONLINE) onlineSettings.model else null,
+                translations = listOf(
+                    TranslationRecord(
+                        sourceLanguage = translated.direction.source.name,
+                        targetLanguage = translated.direction.target.name,
+                        sourceText = translated.sourceText,
+                        translatedText = translated.translatedText,
+                        origin = translated.origin.name,
+                        offlineFallbackReason = translated.offlineFallbackReason,
+                        speakerId = segment.speakerId,
+                    ),
+                ),
+            ),
+        )
+    }
+
+    private fun recordRoomAudioClip(clip: CapturedAudioClip, outcome: CloudAudioTranslationResult, latencyMs: Long) {
+        if (!recorder.settings.recordingEnabled) return
+        val turns = (outcome as? CloudAudioTranslationResult.Success)?.segments.orEmpty().map { seg ->
+            TranslationRecord(
+                sourceLanguage = seg.sourceLanguage.name,
+                targetLanguage = seg.targetLanguage.name,
+                sourceText = seg.sourceText,
+                translatedText = seg.translatedText,
+                origin = TranslationOrigin.ONLINE.name,
+                speakerId = seg.speakerId,
+            )
+        }
+        val failure = when (outcome) {
+            is CloudAudioTranslationResult.Failure -> outcome.message
+            is CloudAudioTranslationResult.Unsupported -> outcome.message
+            CloudAudioTranslationResult.Timeout -> "timeout"
+            else -> null
+        }
+        recorder.recordUtterance(
+            wav = clip.wavBytes,
+            metadata = baseUtteranceMetadata(
+                captureMode = LiveCaptureMode.ROOM_AUDIO.name,
+                segmentTimestampMs = System.currentTimeMillis(),
+                durationMs = clip.durationMs,
+                sampleRateHz = clip.sampleRateHz,
+                translationLatencyMs = latencyMs,
+            ).copy(
+                asrEngine = "cloud-audio:${onlineSettings.model}",
+                asrTranscript = turns.joinToString("\n") { it.sourceText },
+                translationModel = onlineSettings.model,
+                translations = if (failure != null) {
+                    listOf(TranslationRecord("", "", "", "", "FAILED", offlineFallbackReason = failure))
+                } else {
+                    turns
+                },
+            ),
+        )
+    }
+
+    private fun baseUtteranceMetadata(
+        captureMode: String,
+        segmentTimestampMs: Long,
+        durationMs: Long,
+        sampleRateHz: Int,
+        translationLatencyMs: Long,
+    ) = UtteranceMetadata(
+        captureMode = captureMode,
+        segmentTimestampMs = segmentTimestampMs,
+        durationMs = durationMs,
+        sampleRateHz = sampleRateHz,
+        speakerId = null,
+        speakerName = null,
+        asrEngine = null,
+        asrTranscript = "",
+        asrDetectedLanguage = null,
+        asrLatencyMs = null,
+        speakerEmbeddingLatencyMs = null,
+        translations = emptyList(),
+        translationLatencyMs = translationLatencyMs,
+        processingMode = mode.name,
+        translationModel = null,
+        translationProviderHost = runCatching { URI(onlineSettings.baseUrl).host }.getOrNull(),
+        micSensitivity = micSensitivity,
+        vadThreshold = MicSensitivity.vadThreshold(micSensitivity),
+        inputGain = MicSensitivity.inputGain(micSensitivity),
+        appVersionName = BuildConfig.VERSION_NAME,
+        appVersionCode = BuildConfig.VERSION_CODE,
+    )
 
     private suspend fun translateSegmentText(
         segment: RoomSpeechSegment,
@@ -623,6 +751,7 @@ class TranslatorViewModel(
             CloudAudioTranslationResult.Failure(err.message ?: "Online audio translation failed")
         }
         val elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)
+        recordRoomAudioClip(clip, outcome, elapsedMs)
 
         audioCommitMutex.withLock {
             pendingAudioClips = (pendingAudioClips - 1).coerceAtLeast(0)
@@ -1003,6 +1132,7 @@ class TranslatorViewModel(
 }
 
 private const val MAX_CONVERSATION_ENTRIES = 100
+private const val LOCAL_ASR_ENGINE = "sherpa-onnx/parakeet-tdt-0.6b-v3-int8"
 private const val MAX_AUDIO_CONTEXT_TURNS = 4
 private const val MAX_CONCURRENT_AUDIO_CLIPS = 3
 

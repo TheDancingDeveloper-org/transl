@@ -54,6 +54,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -229,6 +230,7 @@ fun TranslatorApp(viewModel: TranslatorViewModel) {
             settings = viewModel.onlineSettings,
             micSensitivity = viewModel.micSensitivity,
             onMicSensitivityChange = viewModel::updateMicSensitivity,
+            recordingSection = { RecordingSettingsSection(viewModel) },
             onDismiss = viewModel::closeSettings,
             onSave = viewModel::saveOnlineSettings,
             onTestConnection = { baseUrl, apiKey, model ->
@@ -255,7 +257,12 @@ private fun CompactLiveBar(
         viewModel.activeLiveCaptureMode == LiveCaptureMode.ROOM_AUDIO
     val isLocalSherpa = viewModel.activeLiveCaptureMode == LiveCaptureMode.LOCAL_SHERPA_ASR
 
+    val recording by viewModel.recordingStatus.collectAsState()
     val metricsSuffix = buildString {
+        if (recording.activeConversationId != null) {
+            append(" · ● REC")
+            if (recording.queuedItems > 0) append(" (${recording.queuedItems} queued)")
+        }
         if (viewModel.pendingAudioClips > 0) {
             append(" · ${viewModel.pendingAudioClips} pending")
         }
@@ -865,6 +872,7 @@ private fun OnlineSettingsDialog(
     settings: OnlineTranslationSettings,
     micSensitivity: Float,
     onMicSensitivityChange: (Float) -> Unit,
+    recordingSection: @Composable () -> Unit,
     onDismiss: () -> Unit,
     onSave: (
         apiKey: String,
@@ -953,6 +961,8 @@ private fun OnlineSettingsDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                HorizontalDivider()
+                recordingSection()
                 HorizontalDivider()
                 Text(
                     "Online translation",
@@ -1194,4 +1204,87 @@ internal fun speakerPaletteIndex(
 private fun speakerColorStyle(index: Int, darkTheme: Boolean): SpeakerColorStyle {
     val palette = if (darkTheme) DARK_SPEAKER_PALETTE else LIGHT_SPEAKER_PALETTE
     return palette[Math.floorMod(index, palette.size)]
+}
+
+@Composable
+private fun RecordingSettingsSection(viewModel: TranslatorViewModel) {
+    val saved = viewModel.recordingSettings
+    val status by viewModel.recordingStatus.collectAsState()
+    var recordingEnabled by remember(saved) { mutableStateOf(saved.recordingEnabled) }
+    var uploadEnabled by remember(saved) { mutableStateOf(saved.uploadEnabled) }
+    var endpoint by remember(saved) { mutableStateOf(saved.endpoint) }
+    var bucket by remember(saved) { mutableStateOf(saved.bucket) }
+    var prefix by remember(saved) { mutableStateOf(saved.prefix) }
+    var region by remember(saved) { mutableStateOf(saved.region) }
+    var accessKeyId by remember(saved) { mutableStateOf(saved.accessKeyId) }
+    var secretAccessKey by remember(saved) { mutableStateOf(saved.secretAccessKey) }
+    var pathStyle by remember(saved) { mutableStateOf(saved.pathStyle) }
+    var deleteAfterUpload by remember(saved) { mutableStateOf(saved.deleteAfterUpload) }
+    val edited = RecordingSettings(
+        recordingEnabled, uploadEnabled, endpoint, bucket, prefix, region,
+        accessKeyId, secretAccessKey, pathStyle, deleteAfterUpload,
+    )
+
+    Text("Conversation recording", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+    Text(
+        "Saves each live utterance as a WAV with a JSON sidecar (transcript, translation, languages, mic and model settings) " +
+            "so translation and speech recognition can be tuned. Only record people who have agreed to it.",
+        style = MaterialTheme.typography.bodySmall,
+    )
+    SettingCheckbox(
+        checked = recordingEnabled,
+        onCheckedChange = { recordingEnabled = it },
+        title = "Record conversations",
+        description = "Shows ● REC in the live bar while recording.",
+    )
+    SettingCheckbox(
+        checked = uploadEnabled,
+        onCheckedChange = { uploadEnabled = it },
+        title = "Upload to S3 storage",
+        description = "Queued on the phone and uploaded in the background when the endpoint is reachable (e.g. on Tailscale).",
+    )
+    if (uploadEnabled) {
+        OutlinedTextField(endpoint, { endpoint = it }, label = { Text("S3 endpoint") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        OutlinedTextField(bucket, { bucket = it }, label = { Text("Bucket") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        OutlinedTextField(prefix, { prefix = it }, label = { Text("Key prefix") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        OutlinedTextField(region, { region = it }, label = { Text("Region") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        OutlinedTextField(accessKeyId, { accessKeyId = it }, label = { Text("Access key ID") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        OutlinedTextField(
+            secretAccessKey,
+            { secretAccessKey = it },
+            label = { Text("Secret access key") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+        )
+        SettingCheckbox(pathStyle, { pathStyle = it }, "Path-style addressing", "Required for Garage and MinIO.")
+        SettingCheckbox(
+            deleteAfterUpload,
+            { deleteAfterUpload = it },
+            "Delete from phone after upload",
+            "Off keeps an archived copy on the phone after each confirmed upload.",
+        )
+    }
+    val statusText = buildString {
+        append(if (status.recordingEnabled) "Recording on" else "Recording off")
+        append(" · ${status.queuedItems} queued (${status.queuedBytes / 1024} KB)")
+        if (status.uploading) append(" · uploading…")
+        if (status.uploadedThisRun > 0) append(" · ${status.uploadedThisRun} uploaded")
+        status.lastError?.let { append("\n$it") }
+        status.nextRetryAtMs?.let {
+            val secs = ((it - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
+            append(" · retry in ${secs}s")
+        }
+    }
+    Text(
+        statusText,
+        style = MaterialTheme.typography.bodySmall,
+        color = if (status.lastError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(onClick = { viewModel.saveRecordingSettings(edited) }, enabled = edited != saved) { Text("Save recording") }
+        OutlinedButton(onClick = viewModel::uploadRecordingsNow, enabled = status.uploadEnabled && status.queuedItems > 0) {
+            Text("Upload now")
+        }
+    }
 }
