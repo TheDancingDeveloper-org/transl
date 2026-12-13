@@ -51,6 +51,9 @@ data class RoomSpeechSegment(
     val speakerEmbeddingLatencyMs: Long,
     val timestampMs: Long,
     val speakersSnapshot: List<SpeakerProfile>,
+    /** Raw 16 kHz mono capture of this segment (after input gain, before ASR normalisation), for recording. */
+    val audioSamples: FloatArray? = null,
+    val sampleRateHz: Int = 16_000,
 )
 
 interface LiveSpeechPipelinePort {
@@ -464,6 +467,8 @@ class SherpaLiveRoomEngine(
                             speakerEmbeddingLatencyMs = embMs,
                             timestampMs = System.currentTimeMillis(),
                             speakersSnapshot = profiles,
+                            audioSamples = rawSamples,
+                            sampleRateHz = SAMPLE_RATE,
                         )
                         postIfActive(sessionId) { onSegmentReady(resultSegment) }
                     }
